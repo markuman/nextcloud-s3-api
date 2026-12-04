@@ -626,3 +626,88 @@ def test_complete_with_heartbeats_cleans_up(heartbeat_always, boto, s3, nc, env,
     assert r.xml().findtext(f"{NS}ETag") == compound_etag(parts)
     assert not nc.exists(f"{env.main.folder}/.s3-uploads/{upload_id}")
     assert s3.get(bucket, key).body == b"".join(parts)
+
+
+@pytest.mark.parametrize("method", ["PUT", "POST", "DELETE"])
+def test_part_number_without_upload_id_is_refused(s3, bucket, prefix, method):
+    """Used to fall through to PutObject and replace the object with what
+    was meant to be one part of it."""
+    key = prefix + "x"
+    assert s3.put(bucket, key, b"original").status == 200
+    r = s3.request(method, bucket, key, b"part", query={"partNumber": "1"})
+    assert r.status == 400
+    assert r.error_code == "InvalidRequest"
+    assert s3.get(bucket, key).body == b"original"
+
+
+@pytest.mark.parametrize("method", ["GET", "PUT", "DELETE"])
+def test_uploads_with_other_methods_is_refused(s3, bucket, prefix, method):
+    key = prefix + "x"
+    assert s3.put(bucket, key, b"original").status == 200
+    r = s3.request(method, bucket, key, query={"uploads": ""}, raw_query="uploads")
+    assert r.status == 400
+    assert r.error_code == "InvalidRequest"
+    assert s3.get(bucket, key).body == b"original"
+
+
+@pytest.mark.parametrize("number", ["1abc", " ", "1.0", "-1", "100000"])
+def test_complete_with_malformed_part_number(s3, boto, bucket, upload, number):
+    """`(int)"1abc"` is 1; the part list has to say what it means."""
+    key, upload_id = upload
+    etag = put_part(boto, bucket, key, upload_id, 1, b"x")
+    r = complete_raw(s3, bucket, key, upload_id, [(number, etag)])
+    assert r.status == 400
+    assert r.error_code == "MalformedXML"
+
+
+def test_complete_location_is_url_encoded(boto, bucket, prefix):
+    key = prefix + "a b?c#d"
+    upload_id = boto.create_multipart_upload(Bucket=bucket, Key=key)["UploadId"]
+    etag = put_part(boto, bucket, key, upload_id, 1, b"x")
+    out = complete(boto, bucket, key, upload_id, [(1, etag)])
+    assert out["Location"].endswith("/" + bucket + "/" + prefix + "a%20b%3Fc%23d")
+
+
+def test_concurrent_completions_store_the_object_once(boto, s3, bucket, upload):
+    """A retry racing the first completion used to assemble a second copy
+    and fail half way once the first deleted the parts. Now one wins and
+    the other is told to back off or that the upload is gone."""
+    key, upload_id = upload
+    parts = [os.urandom(5 * MiB), b"tail"]
+    etags = [put_part(boto, bucket, key, upload_id, i + 1, p) for i, p in enumerate(parts)]
+    with ThreadPoolExecutor(4) as pool:
+        results = list(pool.map(lambda _: complete_raw(s3, bucket, key, upload_id, list(zip([1, 2], etags))), range(4)))
+    ok = [r for r in results if r.status == 200 and b"<Error>" not in r.body]
+    assert len(ok) == 1
+    for r in results:
+        if r not in ok:
+            assert r.error_code in ("SlowDown", "NoSuchUpload"), r.body
+    assert s3.get(bucket, key).body == b"".join(parts)
+
+
+def test_negative_heartbeat_interval_falls_back_to_the_default(occ, boto, s3, bucket, upload):
+    """A negative interval acted as 0, a flush per 8 KiB. With the default
+    of 10 s a small completion is answered in one piece."""
+    occ("config:system:set", "s3_api.heartbeat_interval", "--type=integer", "--value=-1")
+    try:
+        key, upload_id = upload
+        etag = put_part(boto, bucket, key, upload_id, 1, b"tail")
+        r = complete_raw(s3, bucket, key, upload_id, [(1, etag)])
+        assert r.status == 200
+        assert r.header("content-length") is not None
+        assert not r.body.startswith(b'<?xml version="1.0" encoding="UTF-8"?>\n ')
+    finally:
+        occ("config:system:delete", "s3_api.heartbeat_interval")
+
+
+def test_part_without_an_md5_etag_is_refused(boto, s3, sql, bucket, upload):
+    """A part that could not be read when it was hashed carries Nextcloud's
+    etag instead of an MD5; that was a 500 from hex2bin()."""
+    key, upload_id = upload
+    data = os.urandom(64)
+    etag = put_part(boto, bucket, key, upload_id, 1, data)
+    sql("UPDATE oc_s3api_etags SET etag = ? WHERE etag = ?", "6750a1b2c3d4e", etag.strip('"'))
+    r = complete_raw(s3, bucket, key, upload_id, [(1, '"6750a1b2c3d4e"')])
+    assert r.status == 400
+    assert r.error_code == "InvalidPart"
+    assert b"could not be read" in r.body

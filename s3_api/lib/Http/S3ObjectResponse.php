@@ -27,6 +27,9 @@ class S3ObjectResponse extends Response implements ICallbackResponse {
 
 	private const CHUNK = 1024 * 1024;
 
+	/** The Content-Length announced; never more is sent. */
+	private int|float $length;
+
 	/**
 	 * @param File $file the object to serve
 	 * @param bool $includeBody false for HEAD, where only headers are sent
@@ -48,6 +51,7 @@ class S3ObjectResponse extends Response implements ICallbackResponse {
 		$this->setStatus($isRange ? Http::STATUS_PARTIAL_CONTENT : Http::STATUS_OK);
 
 		$length = $isRange ? ($rangeEnd - $rangeStart + 1) : $size;
+		$this->length = $length;
 
 		$mimeType = $file->getMimeType();
 		$this->addHeader('Content-Type', $mimeType);
@@ -101,50 +105,57 @@ class S3ObjectResponse extends Response implements ICallbackResponse {
 		}
 
 		try {
-			if ($this->rangeStart !== null && $this->rangeEnd !== null) {
-				$this->copyRange($handle, $this->rangeStart, $this->rangeEnd);
-			} else {
-				while (!feof($handle)) {
-					$buf = fread($handle, self::CHUNK);
-					if ($buf === false) {
-						break;
-					}
-					echo $buf;
-					flush();
-				}
-			}
+			$sent = $this->copy($handle, $this->rangeStart ?? 0, $this->length);
 		} finally {
 			fclose($handle);
+		}
+
+		// Content-Length has gone out and cannot be taken back. Bytes past
+		// it, from a file that grew meanwhile -- it is not locked while it
+		// is read --, used to go out too and were read as the start of the
+		// next response on the connection; they are not sent any more.
+		// Fewer -- the file shrank, a read or the skip to the range failed
+		// -- the client sees as a body cut short. Logged, since nothing
+		// else tells.
+		if ($sent < $this->length) {
+			\OCP\Server::get(\Psr\Log\LoggerInterface::class)->warning('S3 object response ended short of its Content-Length', [
+				'app' => 's3_api',
+				'path' => $this->file->getPath(),
+				'announced' => $this->length,
+				'sent' => $sent,
+			]);
 		}
 	}
 
 	/**
-	 * Emit `[$start, $end]` inclusive.
+	 * Emit `$length` bytes from `$start` on, or fewer if the file ends first.
 	 *
 	 * @param resource $handle
+	 * @return int bytes sent
 	 */
-	private function copyRange($handle, int $start, int $end): void {
+	private function copy($handle, int $start, int|float $length): int {
 		if ($start > 0 && fseek($handle, $start) !== 0) {
 			// Seeking failed (some storages only stream): skip forward.
 			$skipped = 0;
-			while ($skipped < $start && !feof($handle)) {
+			while ($skipped < $start) {
 				$buf = fread($handle, (int)min(self::CHUNK, $start - $skipped));
 				if ($buf === false || $buf === '') {
-					return;
+					return 0;
 				}
 				$skipped += strlen($buf);
 			}
 		}
 
-		$remaining = $end - $start + 1;
-		while ($remaining > 0 && !feof($handle)) {
-			$buf = fread($handle, (int)min(self::CHUNK, $remaining));
+		$sent = 0;
+		while ($sent < $length) {
+			$buf = fread($handle, (int)min(self::CHUNK, $length - $sent));
 			if ($buf === false || $buf === '') {
 				break;
 			}
 			echo $buf;
 			flush();
-			$remaining -= strlen($buf);
+			$sent += strlen($buf);
 		}
+		return $sent;
 	}
 }

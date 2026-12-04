@@ -509,7 +509,9 @@ between writers that all go through this API is not affected.
 **AWS Signature V4**, either via the `Authorization` header or as a presigned URL
 (`X-Amz-Signature` in the query string). Requests older than 15 minutes are rejected, as are
 expired presigned URLs; `X-Amz-Expires` is capped at seven days, as on AWS. `host` and every
-`x-amz-*` header the request carries must be signed.
+`x-amz-*` header the request carries must be signed. Other headers need not be, `If-Match` and
+`If-None-Match` included: a client that leaves them unsigned relies on the connection to keep
+them from being stripped, which is one more reason for HTTPS end to end.
 
 The body is bound to the signature as far as the request allows: a literal `x-amz-content-sha256`
 is checked against it, and so are signed `aws-chunked` chunks. `Content-MD5` and `x-amz-checksum-*`

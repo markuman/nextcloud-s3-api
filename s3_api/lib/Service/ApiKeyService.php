@@ -87,10 +87,15 @@ class ApiKeyService {
 
 	public function findByAccessKey(string $accessKey): ?ApiKey {
 		try {
-			return $this->apiKeyMapper->findByAccessKey($accessKey);
+			$key = $this->apiKeyMapper->findByAccessKey($accessKey);
 		} catch (DoesNotExistException) {
 			return null;
 		}
+
+		// MySQL and MariaDB compare case-insensitively under their default
+		// collation, PostgreSQL and SQLite do not. The key is the same on
+		// all of them only if it is compared here once more, byte for byte.
+		return $key->getAccessKey() === $accessKey ? $key : null;
 	}
 
 	public function decryptSecretKey(ApiKey $apiKey): string {

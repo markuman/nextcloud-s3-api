@@ -225,3 +225,62 @@ def test_common_prefixes_are_not_repeated_on_later_pages(s3, bucket, prefix):
             break
     assert objects == [prefix + "b", prefix + "c"]
     assert prefixes == [prefix + "a/", prefix + "d/"]
+
+
+def test_common_prefixes_count_against_max_keys(s3, bucket, prefix):
+    """Only objects counted: `?delimiter=/` over many folders returned all
+    of them in one response, however small max-keys."""
+    put_many(s3, bucket, [prefix + f"d{i:02}/x" for i in range(12)] + [prefix + "e", prefix + "a"])
+    root = s3.list_v2(bucket, prefix=prefix, delimiter="/", max_keys=5).xml()
+    assert root.findtext(f"{NS}IsTruncated") == "true"
+    assert root.findtext(f"{NS}KeyCount") == "5"
+    assert keys_of(root) == [prefix + "a"]
+    assert prefixes_of(root) == [prefix + f"d{i:02}/" for i in range(4)]
+
+
+def test_paging_through_common_prefixes(s3, bucket, prefix):
+    names = [f"d{i:02}/x" for i in range(7)] + ["d03/y", "e", "a", "d05/z/w"]
+    put_many(s3, bucket, [prefix + n for n in names])
+    for page in (1, 2, 3):
+        objects, prefixes, token = [], [], None
+        for _ in range(50):
+            params = {"prefix": prefix, "delimiter": "/", "max_keys": page}
+            if token:
+                params["continuation_token"] = token
+            root = s3.list_v2(bucket, **params).xml()
+            assert len(keys_of(root)) + len(prefixes_of(root)) <= page
+            objects += keys_of(root)
+            prefixes += prefixes_of(root)
+            token = root.findtext(f"{NS}NextContinuationToken")
+            if root.findtext(f"{NS}IsTruncated") != "true":
+                break
+        assert objects == [prefix + "a", prefix + "e"]
+        assert prefixes == [prefix + f"d{i:02}/" for i in range(7)]
+
+
+def test_v1_paging_through_common_prefixes(s3, bucket, prefix):
+    put_many(s3, bucket, [prefix + f"d{i}/x" for i in range(5)])
+    prefixes, marker = [], ""
+    for _ in range(20):
+        query = {"prefix": prefix, "delimiter": "/", "max-keys": "2"}
+        if marker:
+            query["marker"] = marker
+        root = s3.request("GET", bucket, query=query).xml()
+        prefixes += prefixes_of(root)
+        if root.findtext(f"{NS}IsTruncated") != "true":
+            break
+        marker = root.findtext(f"{NS}NextMarker")
+        assert marker
+    assert prefixes == [prefix + f"d{i}/" for i in range(5)]
+
+
+def test_start_after_inside_a_common_prefix(s3, bucket, prefix):
+    """A start-after or marker the client set inside a prefix still has keys
+    after it under that prefix, so the prefix is reported, as on S3."""
+    put_many(s3, bucket, [prefix + k for k in ("a/x", "a/y", "b")])
+    root = s3.list_v2(bucket, prefix=prefix, delimiter="/", start_after=prefix + "a/x").xml()
+    assert prefixes_of(root) == [prefix + "a/"]
+    assert keys_of(root) == [prefix + "b"]
+    root = s3.request("GET", bucket, query={"prefix": prefix, "delimiter": "/", "marker": prefix + "a/x"}).xml()
+    assert prefixes_of(root) == [prefix + "a/"]
+    assert keys_of(root) == [prefix + "b"]

@@ -282,7 +282,15 @@ class S3RequestBody {
 				throw new S3AuthException('IncompleteBody', 'The request body could not be read', Http::STATUS_BAD_REQUEST);
 			}
 			if ($buf === '') {
-				continue;
+				// feof() only turns true with the read that comes back empty.
+				if (feof($in)) {
+					break;
+				}
+				// Nothing and no EOF: a stream that will not move on.
+				// Spinning would hold the worker forever, and stopping
+				// quietly would store a truncated body when there is no
+				// Content-Length to hold it to.
+				throw new S3AuthException('IncompleteBody', 'The request body could not be read', Http::STATUS_BAD_REQUEST);
 			}
 			$total += strlen($buf);
 			$this->assertWithin($total, $maxBytes);
@@ -462,14 +470,13 @@ class S3RequestBody {
 		while ($remaining > 0) {
 			$buf = fread($in, (int)min($remaining, self::CHUNK));
 			if ($buf === false || $buf === '') {
-				if (feof($in)) {
-					throw new S3AuthException(
-						'IncompleteBody',
-						'aws-chunked body ended mid-chunk',
-						Http::STATUS_BAD_REQUEST,
-					);
-				}
-				continue;
+				// At EOF or not: a read that yields nothing does not get the
+				// chunk any further, and retrying it would spin forever.
+				throw new S3AuthException(
+					'IncompleteBody',
+					'aws-chunked body ended mid-chunk',
+					Http::STATUS_BAD_REQUEST,
+				);
 			}
 			$hash->update($buf);
 			if ($chunkHash !== null) {

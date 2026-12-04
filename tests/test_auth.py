@@ -350,3 +350,33 @@ def test_boto3_error_codes(boto_ro, bucket, prefix):
     with pytest.raises(ClientError) as e:
         boto_ro.put_object(Bucket=bucket, Key=prefix + "x", Body=b"x")
     assert e.value.response["Error"]["Code"] == "AccessDenied"
+
+
+def test_access_key_is_case_sensitive(env, s3, bucket, prefix):
+    """MySQL/MariaDB match a lower-cased key under their default collation;
+    the key has to be the same on every database."""
+    lower = S3Client(env.endpoint, s3.access_key.lower(), s3.secret_key)
+    r = lower.get(bucket, prefix + "x")
+    assert r.status == 403
+    assert r.error_code == "InvalidAccessKeyId"
+
+
+def test_success_forgives_only_its_own_key(occ, sql, env, bucket, prefix):
+    """A client that fixed its secret is not throttled on for hours; the
+    guesses at other keys from the same address stay on record."""
+    action = "s3_api_auth"
+    sql("DELETE FROM oc_bruteforce_attempts WHERE action = ?", action)
+    occ("config:system:set", "auth.bruteforce.protection.enabled", "--type=boolean", "--value=true")
+    occ("config:system:set", "auth.bruteforce.protection.force.database", "--type=boolean", "--value=true")
+    try:
+        client = env.client(env.rw)
+        client.get(bucket, prefix + "x", secret="wrong")
+        S3Client(env.endpoint, "NOSUCHKEY0000000000X", "x").head(bucket, prefix + "x")
+        assert len(sql("SELECT id FROM oc_bruteforce_attempts WHERE action = ?", action)) == 2
+        assert client.put(bucket, prefix + "x", b"x").status == 200
+        rows = sql("SELECT metadata FROM oc_bruteforce_attempts WHERE action = ?", action)
+        assert [json.loads(r["metadata"]).get("accessKey") for r in rows] == ["NOSUCHKEY0000000000X"]
+    finally:
+        occ("config:system:set", "auth.bruteforce.protection.enabled", "--type=boolean", "--value=false")
+        occ("config:system:delete", "auth.bruteforce.protection.force.database")
+        sql("DELETE FROM oc_bruteforce_attempts WHERE action = ?", action)

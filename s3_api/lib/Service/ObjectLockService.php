@@ -121,9 +121,8 @@ class ObjectLockService {
 	 */
 	public function withLock(Folder $bucketFolder, string $objectKey, \Closure $operation, int|float $writeBytes = 0) {
 		$name = $this->locationFor($bucketFolder, $objectKey);
-		$lease = (int)min(ceil($writeBytes / self::WRITE_RATE_FLOOR), self::MAX_LEASE_SECONDS);
 
-		return $this->run($name, $operation, self::STALE_AFTER_SECONDS, $lease);
+		return $this->run($name, $operation, self::STALE_AFTER_SECONDS, $this->lease($writeBytes));
 	}
 
 	/**
@@ -139,11 +138,21 @@ class ObjectLockService {
 	 * @param int $staleAfter seconds after which a waiter breaks the lock;
 	 *        short for a lock whose holder only saves others work, as
 	 *        breaking it early costs that work twice and nothing else
+	 * @param int|float $writeBytes how much `$operation` writes, when known;
+	 *        extends the lock as for withLock()
 	 * @return T
 	 * @throws S3AuthException when the lock cannot be acquired in time
 	 */
-	public function withNamedLock(string $name, \Closure $operation, int $staleAfter) {
-		return $this->run($name, $operation, $staleAfter, 0);
+	public function withNamedLock(string $name, \Closure $operation, int $staleAfter, int|float $writeBytes = 0) {
+		return $this->run($name, $operation, $staleAfter, $this->lease($writeBytes));
+	}
+
+	/**
+	 * Seconds a write of `$writeBytes` moves its lock's `acquired_at`
+	 * forward, see WRITE_RATE_FLOOR.
+	 */
+	private function lease(int|float $writeBytes): int {
+		return (int)min(ceil($writeBytes / self::WRITE_RATE_FLOOR), self::MAX_LEASE_SECONDS);
 	}
 
 	/**

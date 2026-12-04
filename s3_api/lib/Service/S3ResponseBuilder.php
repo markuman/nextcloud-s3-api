@@ -302,8 +302,10 @@ class S3ResponseBuilder {
 	 * Descent is prefix-aware: only folders on the prefix path are entered, and
 	 * with a delimiter the walk stops at the first level below the prefix and
 	 * reports the rest as common prefixes. Enumeration halts once a full page
-	 * plus one key has been seen, so listing a small prefix in a large bucket
-	 * does not traverse the whole tree.
+	 * plus one entry -- key or common prefix -- has been seen, so listing a
+	 * small prefix in a large bucket does not traverse the whole tree. The
+	 * walk meets entries in key order, a common prefix before every key it
+	 * covers, so the first max-keys of them are the page.
 	 *
 	 * @return array{objects: list<array{key: string, lastModified: string, etag: string, size: int|float}>, commonPrefixes: list<string>, truncated: bool, next: ?string}
 	 */
@@ -347,23 +349,44 @@ class S3ResponseBuilder {
 
 		$this->walk($start, $literal, $prefix, $delimiter, $after, $maxKeys, $objects, $commonPrefixes);
 
-		usort($objects, static fn(array $a, array $b): int => strcmp($a['key'], $b['key']));
-		$commonPrefixes = array_values(array_unique($commonPrefixes));
-		sort($commonPrefixes);
+		// Objects and common prefixes share the page, as on S3: max-keys
+		// counts both. Counting objects alone let a folder with a hundred
+		// thousand subfolders answer `?delimiter=/` with all of them in one
+		// response, built in memory.
+		$entries = [];
+		foreach ($objects as $object) {
+			$entries[] = ['key' => $object['key'], 'object' => $object];
+		}
+		foreach (array_keys($commonPrefixes) as $cp) {
+			$entries[] = ['key' => (string)$cp, 'object' => null];
+		}
+		usort($entries, static fn(array $a, array $b): int => strcmp($a['key'], $b['key']));
 
-		$truncated = count($objects) > $maxKeys;
+		$truncated = count($entries) > $maxKeys;
 		if ($truncated) {
-			$objects = array_slice($objects, 0, $maxKeys);
+			$entries = array_slice($entries, 0, $maxKeys);
 		}
 
+		$objects = [];
+		$prefixes = [];
+		foreach ($entries as $entry) {
+			if ($entry['object'] === null) {
+				$prefixes[] = $entry['key'];
+			} else {
+				$objects[] = $entry['object'];
+			}
+		}
+
+		// The last entry may be a common prefix: continuing after it skips
+		// every key under it, see rollUp().
 		$next = null;
-		if ($truncated && $objects !== []) {
-			$next = $objects[count($objects) - 1]['key'];
+		if ($truncated && $entries !== []) {
+			$next = $entries[count($entries) - 1]['key'];
 		}
 
 		return [
 			'objects' => $this->withEtags($objects),
-			'commonPrefixes' => $commonPrefixes,
+			'commonPrefixes' => $prefixes,
 			'truncated' => $truncated,
 			'next' => $next,
 		];
@@ -371,7 +394,8 @@ class S3ResponseBuilder {
 
 	/**
 	 * @param list<array{key: string, lastModified: string, size: int|float, file: File}> $objects
-	 * @param list<string> $commonPrefixes
+	 * @param array<string, true> $commonPrefixes as a set, so a prefix many
+	 *        keys roll up into counts once against the page
 	 */
 	private function walk(
 		Folder $folder,
@@ -383,8 +407,8 @@ class S3ResponseBuilder {
 		array &$objects,
 		array &$commonPrefixes,
 	): void {
-		// One extra key is enough to know the page is truncated.
-		if (count($objects) > $maxKeys) {
+		// One extra entry is enough to know the page is truncated.
+		if (count($objects) + count($commonPrefixes) > $maxKeys) {
 			return;
 		}
 
@@ -458,14 +482,16 @@ class S3ResponseBuilder {
 					$cut = strpos($rest, $delimiter);
 					if ($cut !== false) {
 						// Roll the whole subtree up into a single common prefix.
-						$commonPrefixes[] = $prefix . substr($rest, 0, $cut + strlen($delimiter));
+						if ($this->rollUp($prefix . substr($rest, 0, $cut + strlen($delimiter)), $after, $maxKeys, $objects, $commonPrefixes)) {
+							return;
+						}
 						continue;
 					}
 				}
 
 				$this->walk($node, $folderPrefix, $prefix, $delimiter, $after, $maxKeys, $objects, $commonPrefixes);
 
-				if (count($objects) > $maxKeys) {
+				if (count($objects) + count($commonPrefixes) > $maxKeys) {
 					return;
 				}
 				continue;
@@ -487,7 +513,9 @@ class S3ResponseBuilder {
 				$rest = substr($key, strlen($prefix));
 				$cut = strpos($rest, $delimiter);
 				if ($cut !== false) {
-					$commonPrefixes[] = $prefix . substr($rest, 0, $cut + strlen($delimiter));
+					if ($this->rollUp($prefix . substr($rest, 0, $cut + strlen($delimiter)), $after, $maxKeys, $objects, $commonPrefixes)) {
+						return;
+					}
 					continue;
 				}
 			}
@@ -502,10 +530,28 @@ class S3ResponseBuilder {
 				'file' => $node,
 			];
 
-			if (count($objects) > $maxKeys) {
+			if (count($objects) + count($commonPrefixes) > $maxKeys) {
 				return;
 			}
 		}
+	}
+
+	/**
+	 * Record a common prefix, unless a previous page ended on it or past
+	 * it: a page that ends on a prefix continues after it, and every key
+	 * below it rolls up into that same prefix. A start-after or marker the
+	 * client set inside a prefix (`a/x` for `a/`) is no such page end: keys
+	 * after it still roll up into the prefix, and S3 reports it.
+	 *
+	 * @param array<string, true> $commonPrefixes
+	 * @return bool whether the page is full, plus the one that shows it is
+	 *         truncated
+	 */
+	private function rollUp(string $cp, string $after, int $maxKeys, array $objects, array &$commonPrefixes): bool {
+		if ($after === '' || strcmp($cp, $after) > 0 || ($after !== $cp && str_starts_with($after, $cp))) {
+			$commonPrefixes[$cp] = true;
+		}
+		return count($objects) + count($commonPrefixes) > $maxKeys;
 	}
 
 	/**

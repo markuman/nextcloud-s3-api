@@ -39,6 +39,7 @@ use OCP\IConfig;
 use OCP\IRequest;
 use OCP\Log\Audit\CriticalActionPerformedEvent;
 use OCP\Lock\LockedException;
+use OCP\Security\Bruteforce\IThrottler;
 use Psr\Log\LoggerInterface;
 
 class S3Controller extends Controller {
@@ -84,6 +85,12 @@ class S3Controller extends Controller {
 	 */
 	private const HEARTBEAT_INTERVAL = 10;
 
+	/**
+	 * When a waiting CompleteMultipartUpload breaks another one's lock on
+	 * the same upload, past the lease its size earns: as for object locks.
+	 */
+	private const COMPLETE_LOCK_STALE_SECONDS = 900;
+
 	/** Auth failures that are a wrong guess, as opposed to a stale clock. */
 	private const THROTTLED_CODES = ['InvalidAccessKeyId', 'SignatureDoesNotMatch'];
 
@@ -104,6 +111,9 @@ class S3Controller extends Controller {
 	private array $signedHeaders = [];
 
 	private string $accessKey = '';
+
+	/** Whether the request's own signature checked out. */
+	private bool $authenticated = false;
 
 	/**
 	 * The query parameters, as S3AuthService parsed them for the signature.
@@ -127,6 +137,7 @@ class S3Controller extends Controller {
 		private IEventDispatcher $eventDispatcher,
 		private IFilenameValidator $filenameValidator,
 		private IConfig $config,
+		private IThrottler $throttler,
 		private LoggerInterface $logger,
 	) {
 		parent::__construct($appName, $request);
@@ -202,6 +213,23 @@ class S3Controller extends Controller {
 			$response = $this->dispatch($requested);
 		} catch (\Throwable $e) {
 			$response = $this->exceptionResponse($e, '/' . $path);
+		}
+
+		// A client that got its secret wrong for a while, and now has it
+		// right, should not keep paying for that until the attempts age
+		// out. Only once the whole request went through -- a chunk
+		// signature fails past authentication -- and only this key's own
+		// failures, by the metadata errorResponse() throttles with:
+		// holding one valid key does not wipe the guesses at others.
+		// Asked first: with the database backend the check is a read, the
+		// reset a delete, and almost every request has nothing to reset.
+		if ($this->authenticated && !$response->isThrottled() && $response->getStatus() < 400
+			&& $this->throttler->getDelay($this->request->getRemoteAddress(), self::THROTTLE_ACTION) > 0) {
+			$this->throttler->resetDelay(
+				$this->request->getRemoteAddress(),
+				self::THROTTLE_ACTION,
+				['accessKey' => $this->accessKey],
+			);
 		}
 
 		// A response to HEAD must not carry a body. Error paths build XML
@@ -280,6 +308,7 @@ class S3Controller extends Controller {
 		}
 
 		// Set for this request only; the controller is instantiated per request.
+		$this->authenticated = true;
 		$this->chunkVerifier = $auth['chunkVerifier'];
 		$this->signedHeaders = $auth['signedHeaders'];
 		$this->accessKey = $auth['accessKey'];
@@ -411,9 +440,7 @@ class S3Controller extends Controller {
 			$this->assertWritableKey($objectKey);
 		}
 
-		// Multipart upload subresources. Without this, `PUT ?partNumber=1` fell
-		// through to PutObject and stored a single part as the whole object,
-		// reporting success.
+		// Multipart upload subresources.
 		if (array_key_exists('uploads', $query) && $method === 'POST') {
 			return $this->createMultipartUpload($bucket, $bucketFolder, $bucketName, $objectKey, $permission);
 		}
@@ -435,6 +462,16 @@ class S3Controller extends Controller {
 				$method === 'GET' => $this->listParts($bucket, $bucketFolder, $bucketName, $objectKey, $uploadId, $query, $permission),
 				default => $this->errorResponse('MethodNotAllowed', 'Method not allowed', $resource, Http::STATUS_METHOD_NOT_ALLOWED),
 			};
+		}
+
+		// A multipart call that lost its uploadId, or `?uploads` with another
+		// method, would otherwise be served as PutObject or GetObject: a
+		// single part stored as the whole object, replacing it. GET and HEAD
+		// with partNumber read one part on S3; here they are served the
+		// whole object as before, which writes nothing.
+		if (array_key_exists('uploads', $query)
+			|| ($method !== 'GET' && $method !== 'HEAD' && array_key_exists('partNumber', $query))) {
+			return $this->errorResponse('InvalidRequest', 'Multipart requests need an uploadId; ?uploads is for POST only', $resource, Http::STATUS_BAD_REQUEST);
 		}
 
 		$unsupported = $this->unsupportedSubresource($query, $resource);
@@ -1353,13 +1390,16 @@ class S3Controller extends Controller {
 			return $this->errorResponse('MalformedXML', 'The XML you provided was not well-formed', $resource, Http::STATUS_BAD_REQUEST);
 		}
 
+		// Encoded per segment: a key with a space, `?` or `#` is no URL as
+		// it stands.
 		$location = $this->request->getServerProtocol() . '://' . $this->request->getServerHost()
-			. '/apps/s3_api/s3/' . $bucketName . '/' . $objectKey;
+			. '/apps/s3_api/s3/' . rawurlencode($bucketName) . '/'
+			. implode('/', array_map('rawurlencode', explode('/', $objectKey)));
 
 		// Assembling and storing a large object takes minutes, longer than
 		// the read timeout of many a proxy. The response keeps the
 		// connection busy meanwhile, see S3HeartbeatResponse.
-		$work = function (\Closure $tick) use ($bucketFolder, $bucketName, $objectKey, $upload, $requested, $ifMatch, $ifNoneMatch, $location): string {
+		$assemble = function (\Closure $tick) use ($bucketFolder, $bucketName, $objectKey, $upload, $requested, $ifMatch, $ifNoneMatch, $location): string {
 			// Hashing a large target takes as long as storing it, and
 			// heartbeats along. Should that commit the 200, a failed
 			// condition below goes into its body; the client's retry then
@@ -1403,13 +1443,50 @@ class S3Controller extends Controller {
 			return $this->responseBuilder->completeMultipartUploadXml($location, $bucketName, $objectKey, $result['etag']);
 		};
 
+		// One completion per upload at a time. A second one -- a client
+		// retrying after its proxy gave up on the first -- assembled the
+		// same object again next to it, twice the temp space, and failed
+		// half way once the first had deleted the parts. Now it waits a
+		// moment and gets SlowDown, and its retry after the first is done
+		// finds the upload gone.
+		//
+		// The lock is held for as long as the object takes to store at the
+		// slowest rate allowed for, as an object lock is (see
+		// ObjectLockService::WRITE_RATE_FLOOR), so a large completion does
+		// not lose it half way to a waiter or to the cleanup job. The price,
+		// after a crash mid-way: retries of that upload get SlowDown until
+		// that time and STALE_AFTER_SECONDS are up.
+		$work = function (\Closure $tick) use ($assemble, $bucketFolder, $uploadId, $bucket, $objectKey, $requested): string {
+			$size = $this->multipartService->requestedSize($bucketFolder, $uploadId, $requested);
+			return $this->objectLock->withNamedLock(
+				'complete:' . $uploadId,
+				function () use ($assemble, $tick, $uploadId, $bucket, $objectKey): string {
+					// Gone if another completion got here first.
+					$this->multipartService->get($uploadId, $bucket->getId(), $objectKey);
+					return $assemble($tick);
+				},
+				self::COMPLETE_LOCK_STALE_SECONDS,
+				$size,
+			);
+		};
+
 		return new S3HeartbeatResponse(
 			$work,
 			fn(\Throwable $e): Response => $e instanceof LockedException
 				? $this->errorResponse('SlowDown', 'The object is locked by another operation, please retry', $resource, Http::STATUS_SERVICE_UNAVAILABLE)
 				: $this->exceptionResponse($e, $resource),
-			$this->config->getSystemValueInt('s3_api.heartbeat_interval', self::HEARTBEAT_INTERVAL),
+			$this->heartbeatInterval(),
 		);
+	}
+
+	/**
+	 * Seconds between heartbeats. 0 is kept, the tests need it; a negative
+	 * value would act the same -- a flush per 8 KiB -- and is taken for the
+	 * typo it is rather than slow every completion down.
+	 */
+	private function heartbeatInterval(): int {
+		$interval = $this->config->getSystemValueInt('s3_api.heartbeat_interval', self::HEARTBEAT_INTERVAL);
+		return $interval < 0 ? self::HEARTBEAT_INTERVAL : $interval;
 	}
 
 	private function abortMultipartUpload(
@@ -1580,7 +1657,13 @@ class S3Controller extends Controller {
 
 		$parts = [];
 		foreach ($doc->Part as $part) {
-			$number = (int)$part->PartNumber;
+			// Digits only: a cast would read `10abc` as part 10. Past five
+			// significant digits it is no part number (10000 is the most).
+			$raw = trim((string)$part->PartNumber);
+			if (!ctype_digit($raw) || strlen(ltrim($raw, '0')) > 5) {
+				return null;
+			}
+			$number = (int)$raw;
 			if ($number < 1) {
 				return null;
 			}

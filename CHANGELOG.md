@@ -3,6 +3,85 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com).
 
+## 1.8.1 – 2026-12-04
+
+**Hardening release** after a review of 1.8.0. No migration, no new settings. None of the fixes
+changes what a correct client sends or gets back, except that `ListObjects` with a delimiter now
+pages through common prefixes the way S3 does.
+
+### Security
+- **A part sent without its `uploadId` replaced the object.** `PUT /bucket/key?partNumber=1`
+  (no `uploadId`) was served as `PutObject`: what was meant as one part of a large object became
+  the whole object, and the client was told it had worked. `?uploads` with any method but `POST`
+  was the same: a `GET` read the object, a `PUT` overwrote it. Both are `400 InvalidRequest` now.
+  `GET`/`HEAD` with `partNumber` still serve the whole object, which writes nothing.
+- **`?delimiter=` listings returned every common prefix in one page.** `max-keys` counted
+  objects only, so a folder with many subfolders answered `?delimiter=/` with all of them in a
+  single response, built in memory; a readonly key was enough. Common prefixes now count against
+  `max-keys` as on S3, the page ends on whichever comes first, and
+  `NextContinuationToken`/`NextMarker` can point at a common prefix — the next page continues
+  after everything under it. That bounds the response, not the work: each page still lists the
+  whole folder it walks, so paging through 100 000 subfolders costs a hundred such listings where
+  it used to cost one. A `start-after` or `marker` inside a prefix (`a/x` for `a/`) reports that
+  prefix, as on S3.
+- **Access keys were case-insensitive on MySQL and MariaDB**, by their default collation, and
+  case-sensitive on PostgreSQL and SQLite. Only the exact key works now, on every database. The
+  secret was never affected: the signature still had to match.
+
+### Fixed
+- **A long `CompleteMultipartUpload` could be killed by PHP's time limit** after its `200` had gone
+  out: the client got a body cut short. The request now lifts the limit, as it already ignored
+  the client going away. php-fpm's `request_terminate_timeout` is out of the app's reach and has
+  to allow for the largest completion.
+- **Concurrent `CompleteMultipartUpload` for one upload** — typically a retry after a proxy gave
+  up on the first — each assembled the object in the temp directory, and all but one failed half
+  way once the first deleted the parts, after their `200` had already gone out. One completion
+  runs at a time now; another waits up to 3 s and then gets `503 SlowDown`, and its retry finds
+  the upload completed (`NoSuchUpload`). The lock is held as long as an object lock for the same
+  size: 15 minutes plus the time the parts take at 4 MiB/s, at most six hours on top. A
+  completion that takes longer than that can lose it. The price: should the worker die
+  mid-way (php-fpm restart, OOM, `request_terminate_timeout`), retries of that upload get
+  `SlowDown` until that time is up, where they used to start over at once.
+- **A negative `s3_api.heartbeat_interval`** acted like `0`, a flush every 8 KiB. It falls back to
+  the default of 10 s now; `0` stays as it was, for tests.
+- **`<PartNumber>` was parsed with an integer cast**: `1abc` was part 1. Anything but digits is
+  `400 MalformedXML` now.
+- **A part that could not be read when its ETag was taken** has Nextcloud's etag in place of an
+  MD5. Completing an upload with it was a `500` (a `TypeError` in `hex2bin()`); it is
+  `400 InvalidPart` now, asking for the part to be uploaded again.
+- **A body stream that returned nothing without reaching its end** spun the PHP worker forever,
+  in plain and in `aws-chunked` bodies, and when assembling parts. It is `400 IncompleteBody` now,
+  or the existing size check after assembling. `php://input` does not do this; other streams may.
+- **An object that grew while a `GET` streamed it** sent more bytes than its `Content-Length`;
+  on a kept-alive connection those were read as the start of the next response. No more than the
+  announced length goes out now. A response that ends short of it — the object shrank, or reading
+  it failed — still does, and that is logged.
+- **Fixing a wrong secret did not stop the throttling.** Failed attempts aged out only after
+  hours, and every request from that address waited for them. A request that succeeds now clears
+  the failed attempts of its own access key, and only those: holding one valid key does not wipe
+  out guesses at others. This only helps while requests still get through. Once Nextcloud's
+  brute force protection refuses an address outright, with `429` before the app sees the request,
+  nothing is reset until the attempts age out, or until `occ security:bruteforce:reset <ip>`.
+- **`<Location>` in the `CompleteMultipartUpload` result** carried the key unencoded, which is not
+  a URL for keys with a space, `?` or `#`. Encoded per segment now.
+
+### Known issues
+Found in the same review and left alone on purpose. Each fix would turn away requests that
+existing clients send, gits3 among them.
+- **`If-Match`, `If-None-Match` and `Content-Encoding` need not be signed.** The app requires
+  `host` and every `x-amz-*` header to be signed, not these. Someone able to alter requests in
+  flight — a TLS-terminating proxy — could remove `If-Match` from a conditional write and make it
+  unconditional. The AWS SDKs sign them; gits3 does not. Use HTTPS end to end.
+- **`%2F` in a key** is decoded to `/` before the key is used, while the signature covers the
+  encoded form. `a%2Fb` and `a/b` then name the same object. Nothing leaves the bucket, since
+  `..`, empty segments and the other rules apply to the decoded key.
+- **A presigned URL without `X-Amz-Expires`**, or with a value that is not a number, is valid
+  for the 15 minutes of the clock-skew window rather than being refused. The value is signed, so
+  only the signer can choose it.
+- **The first `GET` or `HEAD` of a large file written outside of S3** (WebDAV, the web UI, the
+  sync client) hashes the whole file before it answers, with no heartbeat, as in 1.7.3. Behind a
+  proxy with a short timeout, the request may time out until the hash is recorded.
+
 ## 1.8.0 – 2026-12-04
 
 **`CompleteMultipartUpload` keeps the connection busy while it works** ([#4]). Assembling a

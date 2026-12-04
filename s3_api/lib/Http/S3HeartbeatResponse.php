@@ -61,6 +61,11 @@ class S3HeartbeatResponse extends Response implements ICallbackResponse {
 		// is still listening: a client gone mid-way would otherwise end the
 		// process at the next heartbeat, half through storing the object.
 		ignore_user_abort(true);
+		// Nor may PHP's time limit end it: Nextcloud sets one at startup,
+		// and running into it after the 200 has gone out leaves a body cut
+		// short, the client none the wiser. php-fpm's
+		// request_terminate_timeout is beyond reach from here.
+		@set_time_limit(0);
 		// PHP's own compression is an output buffer that cannot be removed
 		// while it is on, and holds the heartbeats back.
 		@ini_set('zlib.output_compression', '0');

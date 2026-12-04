@@ -209,6 +209,33 @@ class MultipartService {
 	}
 
 	/**
+	 * Bytes the requested parts add up to, from the part folder's listing
+	 * alone -- no ETag is looked up. Parts that are missing count as 0;
+	 * complete() refuses them later.
+	 *
+	 * @param array<int, array{number: int, etag: string}> $requested
+	 */
+	public function requestedSize(Folder $bucketFolder, string $uploadId, array $requested): int|float {
+		$folder = $this->partFolder($bucketFolder, $uploadId, null);
+		if ($folder === null) {
+			return 0;
+		}
+
+		$sizes = [];
+		foreach ($folder->getDirectoryListing() as $node) {
+			if ($node instanceof File) {
+				$sizes[$node->getName()] = $node->getSize();
+			}
+		}
+
+		$total = 0;
+		foreach ($requested as $part) {
+			$total += $sizes[$this->partName($part['number'])] ?? 0;
+		}
+		return $total;
+	}
+
+	/**
 	 * Parts currently stored for an upload, ordered by part number.
 	 *
 	 * @return array<int, array{number: int, size: int, etag: string, mtime: int}>
@@ -335,7 +362,20 @@ class MultipartService {
 		$binaryEtags = '';
 		foreach ($requested as $part) {
 			$total += $available[$part['number']]['size'];
-			$binaryEtags .= hex2bin($available[$part['number']]['etag']);
+			// A part's ETag is its MD5, unless it could not be read when it
+			// was hashed: then it is Nextcloud's etag, which is no hex digest,
+			// and hex2bin() would fail on it or take it for some other value.
+			// The compound ETag would be wrong either way; the part is not
+			// usable.
+			$partEtag = $available[$part['number']]['etag'];
+			if (preg_match('/^[0-9a-f]{32}$/D', $partEtag) !== 1) {
+				throw new S3AuthException(
+					'InvalidPart',
+					'Part ' . $part['number'] . ' could not be read, please upload it again',
+					Http::STATUS_BAD_REQUEST,
+				);
+			}
+			$binaryEtags .= hex2bin($partEtag);
 		}
 		$free = $bucketFolder->getFreeSpace();
 		if ((is_int($free) || is_float($free)) && $free >= 0 && $total > $free) {
@@ -371,6 +411,11 @@ class MultipartService {
 						$buf = fread($handle, self::CHUNK);
 						if ($buf === false) {
 							throw new S3AuthException('InternalError', 'Cannot read part', Http::STATUS_INTERNAL_SERVER_ERROR);
+						}
+						if ($buf === '') {
+							// Nothing and no EOF would spin here; the size
+							// check below reports a part that ended early.
+							break;
 						}
 						TempFiles::writeAll($assembled, $buf);
 						$tick();
