@@ -2,10 +2,12 @@
 import hashlib
 import os
 import secrets
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from botocore.exceptions import ClientError
+from conftest import object_lock_key
 from s3client import NS, S3Client
 
 MiB = 1024 * 1024
@@ -477,3 +479,150 @@ def test_bucket_on_a_read_only_share_can_still_be_deleted(nc, nc_bob, sql, share
     assert nc_bob.api("DELETE", f"/buckets/{theirs['id']}").status == 200
     assert sql("SELECT COUNT(*) AS n FROM oc_s3api_uploads WHERE bucket_id = ?", theirs["id"]) == [{"n": 0}]
     assert theirs["id"] not in [b["id"] for b in nc_bob.api("GET", "/buckets").json()]
+
+
+# ---- heartbeat: CompleteMultipartUpload that outlasts a proxy ---------------
+
+@pytest.fixture
+def heartbeat_always(occ):
+    """Heartbeats at every chance instead of every 10 s, so a small upload
+    takes the path a large one takes behind a proxy."""
+    occ("config:system:set", "s3_api.heartbeat_interval", "--type=integer", "--value=0")
+    yield
+    occ("config:system:delete", "s3_api.heartbeat_interval")
+
+
+def complete_raw(s3, bucket, key, upload_id, parts, headers=None):
+    body = "".join(f"<Part><PartNumber>{n}</PartNumber><ETag>{e}</ETag></Part>" for n, e in parts)
+    body = f"<CompleteMultipartUpload>{body}</CompleteMultipartUpload>".encode()
+    return s3.request("POST", bucket, key, body, query={"uploadId": upload_id}, headers=headers)
+
+
+def test_complete_sends_heartbeats(heartbeat_always, boto, s3, bucket, upload):
+    """Issue #4: a proxy cut the connection while a large object was being
+    assembled. As on S3, the response starts early with 200 and the XML
+    declaration and is kept busy with whitespace until the result is in."""
+    key, upload_id = upload
+    parts = [os.urandom(5 * MiB), b"tail"]
+    etags = [put_part(boto, bucket, key, upload_id, i + 1, p) for i, p in enumerate(parts)]
+
+    r = complete_raw(s3, bucket, key, upload_id, list(zip([1, 2], etags)))
+    assert r.status == 200
+    assert r.header("x-accel-buffering") == "no"
+    assert r.header("content-length") is None
+    assert r.body.startswith(b'<?xml version="1.0" encoding="UTF-8"?>\n ')
+    head, _, rest = r.body.partition(b"<CompleteMultipartUploadResult")
+    assert head.count(b"<?xml") == 1 and head.split(b"?>", 1)[1].strip() == b""
+    assert r.xml().findtext(f"{NS}ETag") == compound_etag(parts)
+    assert s3.get(bucket, key).body == b"".join(parts)
+
+
+def test_complete_through_boto_with_heartbeats(heartbeat_always, boto, s3, bucket, upload):
+    key, upload_id = upload
+    parts = [os.urandom(5 * MiB), b"tail"]
+    etags = [put_part(boto, bucket, key, upload_id, i + 1, p) for i, p in enumerate(parts)]
+    out = complete(boto, bucket, key, upload_id, list(zip([1, 2], etags)))
+    assert out["ETag"] == compound_etag(parts)
+    assert s3.get(bucket, key).body == b"".join(parts)
+
+
+def test_complete_failing_after_heartbeats_reports_in_the_body(heartbeat_always, boto, s3, nc, sql, env, bucket, upload):
+    """Once the 200 is out, an error can only go into the body. The SDKs look
+    for one there on this call and treat it as the 500 it stands for."""
+    key, upload_id = upload
+    etag = put_part(boto, bucket, key, upload_id, 1, os.urandom(MiB))
+
+    # Hold the key's object lock, as a conditional writer would: the
+    # completion assembles the object, heartbeating, then cannot store it.
+    lock = object_lock_key(nc, sql, env.main.folder, key)
+    sql("INSERT INTO oc_s3api_locks (lock_key, acquired_at) VALUES (?, ?)", lock, int(time.time()))
+    try:
+        r = complete_raw(s3, bucket, key, upload_id, [(1, etag)], headers={"If-None-Match": "*"})
+        assert r.status == 200
+        assert r.body.startswith(b'<?xml version="1.0" encoding="UTF-8"?>\n ')
+        assert r.xml().tag == "Error"
+        assert r.error_code == "SlowDown"
+
+        with pytest.raises(ClientError) as e:
+            boto.complete_multipart_upload(Bucket=bucket, Key=key, UploadId=upload_id,
+                                           MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": etag}]},
+                                           IfNoneMatch="*")
+        assert error_code(e) == "SlowDown"
+    finally:
+        sql("DELETE FROM oc_s3api_locks WHERE lock_key = ?", lock)
+
+    # Nothing was stored and the upload is still there to complete.
+    assert s3.head(bucket, key).status == 404
+    complete(boto, bucket, key, upload_id, [(1, etag)])
+    assert s3.head(bucket, key).status == 200
+
+
+def test_complete_failing_early_keeps_its_status(heartbeat_always, boto, s3, bucket, upload):
+    """Before the first heartbeat nothing is sent: a failed condition is
+    still a plain 412."""
+    key, upload_id = upload
+    s3.put(bucket, key, b"current")
+    etag = put_part(boto, bucket, key, upload_id, 1, b"replacement")
+    r = complete_raw(s3, bucket, key, upload_id, [(1, etag)], headers={"If-None-Match": "*"})
+    assert r.status == 412
+    assert r.error_code == "PreconditionFailed"
+    assert r.header("content-length") == str(len(r.body))
+
+
+def test_complete_heartbeats_while_hashing_the_target(heartbeat_always, boto, s3, nc, env, bucket, upload):
+    """`If-Match` on a target without a recorded ETag hashes all of it
+    first -- for a large one, as long as storing it. Heartbeats go on
+    meanwhile."""
+    key, upload_id = upload
+    nc.mkdirs(f"{env.main.folder}/{key.rsplit('/', 1)[0]}")
+    old = os.urandom(3 * MiB)
+    nc.upload(f"{env.main.folder}/{key}", old)
+    etag = put_part(boto, bucket, key, upload_id, 1, b"new")
+
+    r = complete_raw(s3, bucket, key, upload_id, [(1, etag)],
+                     headers={"If-Match": f'"{hashlib.md5(old).hexdigest()}"'})
+    assert r.status == 200
+    assert r.body.startswith(b'<?xml version="1.0" encoding="UTF-8"?>\n ')
+    assert r.xml().tag == f"{NS}CompleteMultipartUploadResult"
+    assert s3.get(bucket, key).body == b"new"
+
+
+def test_complete_failing_if_match_after_hashing_reports_in_the_body(heartbeat_always, boto, s3, nc, env, bucket, upload):
+    """A wrong `If-Match` on a target without a recorded ETag is only known
+    once all of it is hashed -- with heartbeats, so the 200 is out and the
+    failure goes into its body. The client's retry finds the hash recorded
+    and gets a plain 412 before anything is sent."""
+    key, upload_id = upload
+    nc.mkdirs(f"{env.main.folder}/{key.rsplit('/', 1)[0]}")
+    old = os.urandom(3 * MiB)
+    nc.upload(f"{env.main.folder}/{key}", old)
+    etag = put_part(boto, bucket, key, upload_id, 1, b"new")
+    wrong = {"If-Match": f'"{hashlib.md5(b"something else").hexdigest()}"'}
+
+    r = complete_raw(s3, bucket, key, upload_id, [(1, etag)], headers=wrong)
+    assert r.status == 200
+    assert r.body.startswith(b'<?xml version="1.0" encoding="UTF-8"?>\n ')
+    assert r.xml().tag == "Error"
+    assert r.error_code == "PreconditionFailed"
+
+    r = complete_raw(s3, bucket, key, upload_id, [(1, etag)], headers=wrong)
+    assert r.status == 412
+    assert r.error_code == "PreconditionFailed"
+    assert r.header("content-length") == str(len(r.body))
+
+    # The target is untouched and the upload still there to complete.
+    assert s3.get(bucket, key).body == old
+    complete(boto, bucket, key, upload_id, [(1, etag)])
+    assert s3.get(bucket, key).body == b"new"
+
+
+def test_complete_with_heartbeats_cleans_up(heartbeat_always, boto, s3, nc, env, bucket, upload):
+    """Once the object is stored, with the 200 long out, the parts go."""
+    key, upload_id = upload
+    parts = [os.urandom(5 * MiB) for _ in range(3)] + [b"tail"]
+    etags = [put_part(boto, bucket, key, upload_id, i + 1, p) for i, p in enumerate(parts)]
+    r = complete_raw(s3, bucket, key, upload_id, list(zip(range(1, 5), etags)))
+    assert r.status == 200
+    assert r.xml().findtext(f"{NS}ETag") == compound_etag(parts)
+    assert not nc.exists(f"{env.main.folder}/.s3-uploads/{upload_id}")
+    assert s3.get(bucket, key).body == b"".join(parts)

@@ -3,6 +3,63 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com).
 
+## 1.8.0 – 2026-12-04
+
+**`CompleteMultipartUpload` keeps the connection busy while it works** ([#4]). Assembling a
+large object takes minutes, during which nothing was sent: nginx, Apache, load balancers and
+firewalls in front of Nextcloud gave up after their read or idle timeout, typically 60 s — the
+client saw a `504` (or, from the AWS CLI's CRT client, `SlowDown`) while the object still
+appeared a few minutes later. Now the request sends heartbeats, as S3 does. Not every phase can
+send them, though; see the limits below. No migration.
+
+### Changed
+- **Heartbeats during `CompleteMultipartUpload`, as on S3.** Once the request has run for 10 s,
+  the response is committed: `200 OK`, the XML declaration, then a space every 10 s. The result
+  follows at the end — `<CompleteMultipartUploadResult>`, or an `<Error>` in the body of the
+  `200`. That is what S3 itself does, and what every SDK expects of this call (botocore, the AWS
+  CLI and the other SDKs check its body for `<Error>` and treat one as the `500` it stands for,
+  retries included). Requests that finish within 10 s, and every error found before that — a
+  wrong part, a failed `If-Match`, the chunk signatures of the body — are answered as before,
+  with their own status. The object lock of a conditional completion is only taken once the
+  object is assembled: for a large one, a busy lock is a `SlowDown` in the body of the `200`.
+  - Heartbeats go out while the target is hashed for `If-Match` (again under the lock, should it
+    have changed in between), while the parts are copied, while Nextcloud reads the assembled
+    object to store it, and once more after storing it, before the parts are deleted. Those go
+    with their folder in one call, as before: part by part with heartbeats in between took about
+    200 times as long (35 s instead of 0.14 s for 3000 parts, SQLite on local disk).
+  - **Not covered**: whatever Nextcloud does in one call around the actual write — hooks such as
+    `files_versions` keeping the previous version, an object store finishing its upload, closing
+    and scanning the file; deleting the parts afterwards, quick on local storage, maybe not on
+    others. On local disk, a large write can stall there for several seconds while
+    the kernel writes back; slow storage takes longer. The default interval leaves 50 s of the
+    common 60 s timeouts for that, but no interval can make up for a phase longer than the
+    timeout itself.
+  - An error after the `200` is out can only be reported in the body, and SDKs retry it as a
+    `500`. A failed `If-Match` is caught early on the retry, with a real `412`; a full quota after
+    assembling is assembled again on each retry. The free space check before assembling catches
+    most of that.
+  - The response carries `X-Accel-Buffering: no`, so nginx passes the heartbeats on instead of
+    buffering them (`proxy_buffering`, `fastcgi_buffering`). Everything else that buffers is up to
+    the admin: Apache with php-fpm (`mod_proxy_fcgi`) needs `flushpackets=on` on its
+    `ProxyPass`/`SetHandler` for the PHP backend; compression on the path (`mod_deflate` is
+    switched off by the response under `mod_php` only); load balancers that buffer whole
+    responses, such as some with an HTTP profile.
+  - The interval can be changed in `config.php`:
+    `occ config:system:set s3_api.heartbeat_interval --type=integer --value=N`, in seconds. Keep it
+    well below the shortest idle or read timeout on the way. `0` flushes at every chance and is
+    meant for tests.
+  - A client that goes away meanwhile does not stop the request half way through storing the
+    object — with output going out, PHP would otherwise end it at the next heartbeat. Stray
+    output buffered before the response (a PHP notice, a BOM in `config.php`) is dropped rather
+    than sent ahead of the XML.
+  - Verified against nginx with `proxy_read_timeout 2s` in front of Apache with `mod_php`, data on
+    tmpfs: a 2 GiB completion failed with `504` without heartbeats and succeeded with them. Not
+    tested: php-fpm, object storage as primary storage.
+  - The response to a completion finishing early carries `Content-Length` as before; one with
+    heartbeats is chunked.
+
+[#4]: https://github.com/markuman/nextcloud-s3-api/issues/4
+
 ## 1.7.3 – 2026-11-16
 
 **Bugfix and hardening release** after a review of 1.7.2: one high, five medium and eight low

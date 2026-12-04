@@ -125,6 +125,16 @@ programmatically](#-managing-buckets-and-keys-programmatically).
   per client address; without it every request seems to come from the proxy, and a few dozen
   wrong secrets from anywhere slow down — and eventually lock out — every S3 client of the
   instance
+* **Proxies must not buffer `CompleteMultipartUpload`.** Assembling a large object takes minutes;
+  meanwhile the app sends a `200`, then a space every 10 s, and the result at the end — as S3
+  does. That only keeps a proxy's read or idle timeout from firing if the bytes get through. nginx
+  is told so by the response (`X-Accel-Buffering: no`). Apache with php-fpm needs
+  `flushpackets=on` for the PHP backend (`mod_proxy_fcgi`); compression on the path and load
+  balancers that buffer whole responses have to be switched off for `/apps/s3_api/` by hand.
+  Some steps inside Nextcloud's storage send nothing (version hooks, an object store finishing
+  its upload, the kernel writing back a large file): on slow storage, keep proxy timeouts
+  generous anyway. The interval:
+  `occ config:system:set s3_api.heartbeat_interval --type=integer --value=N`
 * **Give `tempdirectory` room, ideally its own volume.** Every upload is written there in full
   before Nextcloud stores it, a multipart upload is assembled there on completion, and a ranged
   `UploadPartCopy` cuts its range out there. The app bounds each of them (5 GiB per body or part,

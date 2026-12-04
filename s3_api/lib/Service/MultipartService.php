@@ -250,6 +250,9 @@ class MultipartService {
 	 *        the order the client specified
 	 * @param \Closure(resource, int|float, string): File $resolveTarget stores
 	 *        the assembled bytes, given their size and the object's ETag
+	 * @param \Closure(): void $tick called while the parts are copied and
+	 *        while the storage reads the assembled object, see
+	 *        S3HeartbeatResponse
 	 * @return array{file: File, etag: string}
 	 * @throws S3AuthException on unknown, misordered or undersized parts
 	 */
@@ -258,6 +261,7 @@ class MultipartService {
 		Upload $upload,
 		array $requested,
 		\Closure $resolveTarget,
+		\Closure $tick,
 	): array {
 		if ($requested === []) {
 			throw new S3AuthException(
@@ -369,6 +373,7 @@ class MultipartService {
 							throw new S3AuthException('InternalError', 'Cannot read part', Http::STATUS_INTERNAL_SERVER_ERROR);
 						}
 						TempFiles::writeAll($assembled, $buf);
+						$tick();
 					}
 				} finally {
 					fclose($handle);
@@ -383,6 +388,9 @@ class MultipartService {
 			}
 
 			rewind($assembled);
+			// Storing it is one call, and for a large object the longer
+			// half of the work: the heartbeat has to go on while it reads.
+			TickFilter::append($assembled, $tick);
 
 			/** @var File $file */
 			$file = $resolveTarget($assembled, $total, $etag);
@@ -396,6 +404,9 @@ class MultipartService {
 		// an error: the client would retry, and a retry with If-Match would
 		// find the new ETag and fail. What is left, the cleanup job takes
 		// once the upload is a week old.
+		// A heartbeat in between, should storing have taken long after the
+		// last read: that silence and the one of the delete do not add up.
+		$tick();
 		try {
 			$this->discard($bucketFolder, $upload);
 		} catch (\Throwable $e) {
@@ -456,7 +467,9 @@ class MultipartService {
 			return;
 		}
 
-		// The parts' recorded ETags go with them: file ids are reused.
+		// The parts' recorded ETags go with them: file ids are reused. In
+		// one call with their folder, not part by part: that costs a hook
+		// run and a propagation each, minutes for thousands of parts.
 		$partIds = [];
 		foreach ($folder->getDirectoryListing() as $node) {
 			$partIds[] = $node->getId();

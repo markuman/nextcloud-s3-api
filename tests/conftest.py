@@ -7,6 +7,7 @@ neither depend on nor disturb each other and a reused instance (`KEEP=1`)
 just accumulates a few more folders.
 """
 import base64
+import hashlib
 import json
 import os
 import re
@@ -371,3 +372,18 @@ def sql(container):
         return json.loads(container("php", "-r", _SQL, "--", statement, stdin=json.dumps(params)))
 
     return run
+
+
+def object_lock_key(nc, sql, folder, key):
+    """The `lock_key` of the object lock on `key` in the bucket on `folder`.
+
+    Mirrors ObjectLockService::locationFor() -- `<storage>:<path>/<key>`
+    from the bucket folder's file cache row, sha256'd by run(). Change both
+    together.
+    """
+    r = nc.http("PROPFIND", nc.dav_path(folder),
+                b'<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">'
+                b"<d:prop><oc:fileid/></d:prop></d:propfind>", {"Depth": "0"})
+    folder_id = int(re.search(rb"<oc:fileid>(\d+)</oc:fileid>", r.body).group(1))
+    row = sql("SELECT storage, path FROM oc_filecache WHERE fileid = ?", folder_id)[0]
+    return hashlib.sha256(f"{row['storage']}:{row['path'].rstrip('/')}/{key}".encode()).hexdigest()

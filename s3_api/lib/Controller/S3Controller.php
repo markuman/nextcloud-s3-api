@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace OCA\S3Api\Controller;
 
+use OCA\S3Api\Http\S3HeartbeatResponse;
 use OCA\S3Api\Http\S3ObjectResponse;
 use OCA\S3Api\Service\BodyHash;
 use OCA\S3Api\Service\BucketService;
@@ -34,6 +35,7 @@ use OCP\Files\IFilenameValidator;
 use OCP\Files\InvalidPathException;
 use OCP\Files\NotFoundException;
 use OCP\Files\NotPermittedException;
+use OCP\IConfig;
 use OCP\IRequest;
 use OCP\Log\Audit\CriticalActionPerformedEvent;
 use OCP\Lock\LockedException;
@@ -72,6 +74,15 @@ class S3Controller extends Controller {
 	 * this slows guessing at keys without touching the login's own counter.
 	 */
 	private const THROTTLE_ACTION = 's3_api_auth';
+
+	/**
+	 * Seconds between the heartbeats of a CompleteMultipartUpload that takes
+	 * long, see S3HeartbeatResponse. Well below the 60 s that nginx, Apache
+	 * and most load balancers wait for a response by default. Admins can
+	 * change it in config.php: `occ config:system:set
+	 * s3_api.heartbeat_interval --type=integer --value=N`.
+	 */
+	private const HEARTBEAT_INTERVAL = 10;
 
 	/** Auth failures that are a wrong guess, as opposed to a stale clock. */
 	private const THROTTLED_CODES = ['InvalidAccessKeyId', 'SignatureDoesNotMatch'];
@@ -115,6 +126,7 @@ class S3Controller extends Controller {
 		private TempFiles $tempFiles,
 		private IEventDispatcher $eventDispatcher,
 		private IFilenameValidator $filenameValidator,
+		private IConfig $config,
 		private LoggerInterface $logger,
 	) {
 		parent::__construct($appName, $request);
@@ -188,30 +200,8 @@ class S3Controller extends Controller {
 		$path = $requested ?? '';
 		try {
 			$response = $this->dispatch($requested);
-		} catch (S3AuthException $e) {
-			$response = $this->errorResponse($e->getS3Code(), $e->getMessage(), '/' . $path, $e->getHttpStatus());
-		} catch (LockedException) {
-			// Nextcloud's locking surfaces as 423, which S3 clients treat as a
-			// permanent failure. 503 is the retryable equivalent.
-			$response = $this->errorResponse('SlowDown', 'The resource is locked, please retry', '/' . $path, Http::STATUS_SERVICE_UNAVAILABLE);
-		} catch (InvalidPathException) {
-			// A name Nextcloud will not store: too long for one path segment, a
-			// reserved name, a character the admin has forbidden.
-			$response = $this->errorResponse('InvalidArgument', 'The specified key is not valid', '/' . $path, Http::STATUS_BAD_REQUEST);
-		} catch (NotPermittedException | ForbiddenException) {
-			// The bucket folder is a read-only share, the quota is used up, an
-			// access control rule applies, or Nextcloud refused the name (such
-			// as `.htaccess`). The client's doing, not a server fault.
-			$response = $this->errorResponse('AccessDenied', 'Access Denied', '/' . $path, Http::STATUS_FORBIDDEN);
 		} catch (\Throwable $e) {
-			// Without this the framework renders an HTML error page, which no S3
-			// client can parse, and the failure looks like a protocol error
-			// rather than a server fault.
-			$this->logger->error('Unhandled error serving S3 request', [
-				'app' => 's3_api',
-				'exception' => $e,
-			]);
-			$response = $this->errorResponse('InternalError', 'We encountered an internal error, please try again', '/' . $path, Http::STATUS_INTERNAL_SERVER_ERROR);
+			$response = $this->exceptionResponse($e, '/' . $path);
 		}
 
 		// A response to HEAD must not carry a body. Error paths build XML
@@ -231,6 +221,40 @@ class S3Controller extends Controller {
 		}
 
 		return $response;
+	}
+
+	/**
+	 * The S3 error for an exception a handler did not catch itself.
+	 */
+	private function exceptionResponse(\Throwable $e, string $resource): Response {
+		if ($e instanceof S3AuthException) {
+			return $this->errorResponse($e->getS3Code(), $e->getMessage(), $resource, $e->getHttpStatus());
+		}
+		if ($e instanceof LockedException) {
+			// Nextcloud's locking surfaces as 423, which S3 clients treat as a
+			// permanent failure. 503 is the retryable equivalent.
+			return $this->errorResponse('SlowDown', 'The resource is locked, please retry', $resource, Http::STATUS_SERVICE_UNAVAILABLE);
+		}
+		if ($e instanceof InvalidPathException) {
+			// A name Nextcloud will not store: too long for one path segment, a
+			// reserved name, a character the admin has forbidden.
+			return $this->errorResponse('InvalidArgument', 'The specified key is not valid', $resource, Http::STATUS_BAD_REQUEST);
+		}
+		if ($e instanceof NotPermittedException || $e instanceof ForbiddenException) {
+			// The bucket folder is a read-only share, the quota is used up, an
+			// access control rule applies, or Nextcloud refused the name (such
+			// as `.htaccess`). The client's doing, not a server fault.
+			return $this->errorResponse('AccessDenied', 'Access Denied', $resource, Http::STATUS_FORBIDDEN);
+		}
+
+		// Without this the framework renders an HTML error page, which no S3
+		// client can parse, and the failure looks like a protocol error
+		// rather than a server fault.
+		$this->logger->error('Unhandled error serving S3 request', [
+			'app' => 's3_api',
+			'exception' => $e,
+		]);
+		return $this->errorResponse('InternalError', 'We encountered an internal error, please try again', $resource, Http::STATUS_INTERNAL_SERVER_ERROR);
 	}
 
 	/**
@@ -810,7 +834,7 @@ class S3Controller extends Controller {
 	 * long the hash takes; under the lock get() then finds the record,
 	 * unless the file changed meanwhile.
 	 */
-	private function prehashTarget(Folder $bucketFolder, string $objectKey, string $ifMatch, string $ifNoneMatch): void {
+	private function prehashTarget(Folder $bucketFolder, string $objectKey, string $ifMatch, string $ifNoneMatch, ?\Closure $tick = null): void {
 		if ($ifMatch === '' && ($ifNoneMatch === '' || $ifNoneMatch === '*')) {
 			return;
 		}
@@ -818,7 +842,7 @@ class S3Controller extends Controller {
 		try {
 			$current = $bucketFolder->get($objectKey);
 			if ($current instanceof File) {
-				$this->etagService->get($current);
+				$this->etagService->get($current, $tick);
 			}
 		} catch (NotFoundException) {
 			// Nothing to compare against; the precondition decides.
@@ -852,17 +876,19 @@ class S3Controller extends Controller {
 	 * @param \Closure(?File): T $write gets the current target
 	 * @param int|float $writeBytes how much `$write` stores, so the lock is
 	 *        held long enough for it (ObjectLockService::WRITE_RATE_FLOOR)
+	 * @param \Closure(): void|null $tick for a target that changed since it
+	 *        was hashed and is hashed again here, see S3HeartbeatResponse
 	 * @return T
 	 * @throws S3AuthException PreconditionFailed
 	 */
-	private function writeIfPreconditionsHold(Folder $bucketFolder, string $objectKey, string $ifMatch, string $ifNoneMatch, int|float $writeBytes, \Closure $write) {
+	private function writeIfPreconditionsHold(Folder $bucketFolder, string $objectKey, string $ifMatch, string $ifNoneMatch, int|float $writeBytes, \Closure $write, ?\Closure $tick = null) {
 		if ($ifMatch === '' && $ifNoneMatch === '') {
 			return $write($this->targetFile($bucketFolder, $objectKey));
 		}
 
-		return $this->objectLock->withLock($bucketFolder, $objectKey, function () use ($bucketFolder, $objectKey, $ifMatch, $ifNoneMatch, $write) {
+		return $this->objectLock->withLock($bucketFolder, $objectKey, function () use ($bucketFolder, $objectKey, $ifMatch, $ifNoneMatch, $write, $tick) {
 			$existing = $this->targetFile($bucketFolder, $objectKey);
-			if ($this->writePreconditionFails($existing, $ifMatch, $ifNoneMatch)) {
+			if ($this->writePreconditionFails($existing, $ifMatch, $ifNoneMatch, $tick)) {
 				throw $this->preconditionFailed();
 			}
 			return $write($existing);
@@ -1075,15 +1101,19 @@ class S3Controller extends Controller {
 		return null;
 	}
 
-	private function writePreconditionFails(?File $existing, string $ifMatch, string $ifNoneMatch): bool {
+	/**
+	 * @param \Closure(): void|null $tick called while a target without a
+	 *        recorded ETag is hashed, see S3HeartbeatResponse
+	 */
+	private function writePreconditionFails(?File $existing, string $ifMatch, string $ifNoneMatch, ?\Closure $tick = null): bool {
 		if ($ifMatch !== '') {
-			if ($existing === null || !$this->etagMatches($ifMatch, $this->etagService->get($existing))) {
+			if ($existing === null || !$this->etagMatches($ifMatch, $this->etagService->get($existing, $tick))) {
 				return true;
 			}
 		}
 
 		if ($ifNoneMatch !== '' && $existing !== null) {
-			if ($ifNoneMatch === '*' || $this->etagMatches($ifNoneMatch, $this->etagService->get($existing))) {
+			if ($ifNoneMatch === '*' || $this->etagMatches($ifNoneMatch, $this->etagService->get($existing, $tick))) {
 				return true;
 			}
 		}
@@ -1307,24 +1337,41 @@ class S3Controller extends Controller {
 		$ifMatch = trim((string)$this->request->getHeader('If-Match'));
 		$ifNoneMatch = trim((string)$this->request->getHeader('If-None-Match'));
 
+		// What is quick, and what may fail on the client's credentials --
+		// the body's chunk signatures --, is done here, where an error still
+		// gets its status and the brute force throttle.
 		try {
 			$upload = $this->multipartService->get($uploadId, $bucket->getId(), $objectKey);
 
 			// S3 does not require a checksum here, and SDKs do not all send
 			// one; whatever the request does claim about its body is checked.
 			$requested = $this->parseCompleteBody($this->readXmlBody(false, false));
-			if ($requested === null) {
-				return $this->errorResponse('MalformedXML', 'The XML you provided was not well-formed', $resource, Http::STATUS_BAD_REQUEST);
-			}
+		} catch (S3AuthException $e) {
+			return $this->errorResponse($e->getS3Code(), $e->getMessage(), $resource, $e->getHttpStatus());
+		}
+		if ($requested === null) {
+			return $this->errorResponse('MalformedXML', 'The XML you provided was not well-formed', $resource, Http::STATUS_BAD_REQUEST);
+		}
 
-			$this->prehashTarget($bucketFolder, $objectKey, $ifMatch, $ifNoneMatch);
+		$location = $this->request->getServerProtocol() . '://' . $this->request->getServerHost()
+			. '/apps/s3_api/s3/' . $bucketName . '/' . $objectKey;
+
+		// Assembling and storing a large object takes minutes, longer than
+		// the read timeout of many a proxy. The response keeps the
+		// connection busy meanwhile, see S3HeartbeatResponse.
+		$work = function (\Closure $tick) use ($bucketFolder, $bucketName, $objectKey, $upload, $requested, $ifMatch, $ifNoneMatch, $location): string {
+			// Hashing a large target takes as long as storing it, and
+			// heartbeats along. Should that commit the 200, a failed
+			// condition below goes into its body; the client's retry then
+			// finds the hash recorded and gets a plain 412.
+			$this->prehashTarget($bucketFolder, $objectKey, $ifMatch, $ifNoneMatch, $tick);
 
 			// Checked once now, without the lock, so a request that is bound
 			// to fail does not first copy the whole object into the temp
 			// directory; and again under the lock once it is assembled, right
 			// before it is stored, so the lock is not held for that copy. A
 			// failed condition leaves the upload as it was, as on S3.
-			if ($this->writePreconditionFails($this->targetFile($bucketFolder, $objectKey), $ifMatch, $ifNoneMatch)) {
+			if ($this->writePreconditionFails($this->targetFile($bucketFolder, $objectKey), $ifMatch, $ifNoneMatch, $tick)) {
 				throw $this->preconditionFailed();
 			}
 
@@ -1348,19 +1395,20 @@ class S3Controller extends Controller {
 						$this->etagService->set($file, $etag);
 						return $file;
 					},
+					$tick,
 				),
+				$tick,
 			);
-		} catch (S3AuthException $e) {
-			return $this->errorResponse($e->getS3Code(), $e->getMessage(), $resource, $e->getHttpStatus());
-		} catch (LockedException) {
-			return $this->errorResponse('SlowDown', 'The object is locked by another operation, please retry', $resource, Http::STATUS_SERVICE_UNAVAILABLE);
-		}
 
-		$location = $this->request->getServerProtocol() . '://' . $this->request->getServerHost()
-			. '/apps/s3_api/s3/' . $bucketName . '/' . $objectKey;
+			return $this->responseBuilder->completeMultipartUploadXml($location, $bucketName, $objectKey, $result['etag']);
+		};
 
-		return $this->xmlResponse(
-			$this->responseBuilder->completeMultipartUploadXml($location, $bucketName, $objectKey, $result['etag']),
+		return new S3HeartbeatResponse(
+			$work,
+			fn(\Throwable $e): Response => $e instanceof LockedException
+				? $this->errorResponse('SlowDown', 'The object is locked by another operation, please retry', $resource, Http::STATUS_SERVICE_UNAVAILABLE)
+				: $this->exceptionResponse($e, $resource),
+			$this->config->getSystemValueInt('s3_api.heartbeat_interval', self::HEARTBEAT_INTERVAL),
 		);
 	}
 

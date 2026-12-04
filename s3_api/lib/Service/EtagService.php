@@ -60,15 +60,17 @@ class EtagService {
 	 * file hashes; the others wait for it briefly and, if it takes longer,
 	 * get 503 SlowDown and retry until the value is recorded.
 	 *
+	 * @param \Closure(): void|null $tick called while the content is read,
+	 *        see S3HeartbeatResponse
 	 * @throws S3AuthException SlowDown while another request hashes the file
 	 */
-	public function get(File $file): string {
+	public function get(File $file, ?\Closure $tick = null): string {
 		$etag = $this->current($file);
 		if ($etag !== null) {
 			return $etag;
 		}
 
-		return $this->objectLock->withNamedLock('etag:' . $file->getId(), function () use ($file): string {
+		return $this->objectLock->withNamedLock('etag:' . $file->getId(), function () use ($file, $tick): string {
 			// Whoever held the lock before may have recorded it.
 			$etag = $this->current($file);
 			if ($etag !== null) {
@@ -76,7 +78,7 @@ class EtagService {
 			}
 
 			// Either unknown or changed behind our back: recompute from content.
-			$etag = $this->hashContent($file);
+			$etag = $this->hashContent($file, $tick);
 			$this->store($file, $etag);
 			return $etag;
 		}, self::HASH_LOCK_STALE_SECONDS);
@@ -178,11 +180,17 @@ class EtagService {
 		}
 	}
 
-	private function hashContent(File $file): string {
+	/**
+	 * @param \Closure(): void|null $tick
+	 */
+	private function hashContent(File $file, ?\Closure $tick = null): string {
 		$handle = $file->fopen('rb');
 		if ($handle === false) {
 			// Without the bytes there is nothing better than Nextcloud's etag.
 			return $file->getEtag();
+		}
+		if ($tick !== null) {
+			TickFilter::append($handle, $tick);
 		}
 
 		try {
