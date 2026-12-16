@@ -157,8 +157,248 @@
 				style:
 					'border:1px solid var(--color-border, #ccc); border-radius:8px; padding:12px; margin:8px 0;',
 				attrs: { 'data-id': bucket.id },
-				children: [header, keys, controls],
+				children: [header, renderCors(bucket), keys, controls],
 			});
+		}
+
+		// ---- cors ------------------------------------------------------
+
+		// As the server checks it: any scheme (tauri://, capacitor:// too),
+		// host and port, nothing after.
+		// ASCII only: browsers send IDN hosts as punycode.
+		var ORIGIN_RE = /^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\/?#@\\\u0000-\u0020\u007f-\uffff]+$/;
+
+		/**
+		 * For a `*` that reaches beyond one domain, a host it also lets in;
+		 * null when it is harmless: `https://*.example.de` (subdomains) or a
+		 * wildcard port (`https://host:*`).
+		 */
+		function openPatternExample(origin) {
+			var star = origin.indexOf('*');
+			var scheme = origin.indexOf('://');
+			if (origin === '*' || star === -1 || scheme === -1) {
+				return null;
+			}
+			var hostStart = scheme + 3;
+			if (origin.charAt(star - 1) === ':' && star - 1 > hostStart) {
+				return null;
+			}
+			if (star === hostStart && origin.charAt(star + 1) === '.') {
+				return null;
+			}
+			// `app.example.de*` -> `app.example.de.evil.example`,
+			// `*example.de` -> `evilexample.de`.
+			var atHostEnd = star === origin.length - 1 || origin.charAt(star + 1) === ':';
+			return origin.replace('*', atHostEnd ? '.evil.example' : 'evil');
+		}
+
+		/** OC.dialogs.confirm where there is one, the browser's otherwise. */
+		function confirmThen(message, onYes) {
+			if (window.OC && OC.dialogs && typeof OC.dialogs.confirm === 'function') {
+				OC.dialogs.confirm(message, t(APP, 'S3 API'), function (yes) {
+					if (yes) {
+						onYes();
+					}
+				}, true);
+			} else if (window.confirm(message)) {
+				onYes();
+			}
+		}
+
+		function parseOrigins(text) {
+			return text
+				.split('\n')
+				.map(function (line) {
+					return line.trim();
+				})
+				.filter(function (line) {
+					return line !== '';
+				});
+		}
+
+		function saveCors(bucketId, payload) {
+			return fetch(baseUrl + '/buckets/' + bucketId + '/cors', {
+				method: 'PUT',
+				headers: headers({ 'Content-Type': 'application/json' }),
+				body: JSON.stringify(payload),
+			})
+				.then(function (r) {
+					return r.json().then(function (d) {
+						return { ok: r.ok, data: d };
+					});
+				})
+				.then(function (res) {
+					if (!res.ok) {
+						notify((res.data && res.data.error) || t(APP, 'Failed to save the CORS settings.'));
+						return null;
+					}
+					return res.data;
+				})
+				.catch(function () {
+					notify(t(APP, 'Failed to save the CORS settings.'));
+					return null;
+				});
+		}
+
+		/**
+		 * The CORS block of a bucket. Re-rendered in place from the bucket
+		 * the API returns after every change.
+		 */
+		function renderCors(bucket) {
+			var wrap = el('div', { className: 's3api-cors', style: 'margin-top:8px;' });
+			fillCors(wrap, bucket);
+			return wrap;
+		}
+
+		function fillCors(wrap, bucket) {
+			wrap.textContent = '';
+			var cors = bucket.cors || { enabled: false, rules: null, origins: [] };
+			var simple = cors.origins !== null;
+			var checkboxId = 's3api-cors-' + bucket.id;
+
+			var checkbox = el('input', {
+				className: 'checkbox',
+				attrs: { type: 'checkbox', id: checkboxId },
+			});
+			checkbox.checked = !!cors.enabled;
+
+			wrap.appendChild(
+				el('div', {
+					children: [
+						checkbox,
+						el('label', { text: t(APP, 'Enable CORS'), attrs: { for: checkboxId } }),
+					],
+				})
+			);
+
+			var textarea = el('textarea', {
+				style: 'width:100%; max-width:500px; min-height:4em; font-family:monospace;',
+				attrs: {
+					rows: '3',
+					placeholder: 'https://cloud.example.com',
+					'aria-label': t(APP, 'Allowed origins (one per line)'),
+				},
+			});
+			textarea.value = simple ? cors.origins.join('\n') : '';
+
+			function currentOrigins() {
+				return parseOrigins(textarea.value);
+			}
+
+			function apply(data) {
+				if (data) {
+					fillCors(wrap, data);
+				}
+			}
+
+			// Only the switch: the rules stay as stored, whatever unsaved text
+			// is in the box -- which must neither block switching off nor be
+			// saved along with it.
+			checkbox.addEventListener('change', function () {
+				saveCors(bucket.id, { enabled: checkbox.checked }).then(function (data) {
+					if (data) {
+						apply(data);
+					} else {
+						checkbox.checked = !checkbox.checked;
+					}
+				});
+			});
+
+			if (!cors.enabled) {
+				return;
+			}
+
+			var details = el('div', { style: 'margin:6px 0 0 4px;' });
+			details.appendChild(el('label', { text: t(APP, 'Allowed origins (one per line)') }));
+			details.appendChild(el('br'));
+
+			if (simple) {
+				details.appendChild(textarea);
+				var save = el('button', { text: t(APP, 'Save') });
+				save.addEventListener('click', function () {
+					var origins = currentOrigins();
+					var bad = origins.filter(function (o) {
+						return o !== '*' && (!ORIGIN_RE.test(o) || o.split('*').length > 2);
+					});
+					if (bad.length) {
+						notify(t(APP, 'Not an origin (scheme://host[:port], at most one *): {origin}', { origin: bad[0] }));
+						return;
+					}
+					saveCors(bucket.id, { enabled: true, origins: origins }).then(apply);
+				});
+				details.appendChild(el('div', { children: [save] }));
+				if (!origins(cors).length) {
+					details.appendChild(
+						el('p', {
+							text: t(APP, 'No origins yet: browsers are not let in until there is one.'),
+							style: 'color:var(--color-text-maxcontrast, #767676);',
+						})
+					);
+				}
+			} else {
+				textarea.value = (cors.rules || [])
+					.map(function (rule) {
+						return (rule.allowedOrigins || []).join('\n');
+					})
+					.join('\n');
+				textarea.readOnly = true;
+				details.appendChild(textarea);
+				details.appendChild(
+					el('p', {
+						text: n(APP, 'The rules were set through the S3 API (%n rule).', 'The rules were set through the S3 API (%n rules).', (cors.rules || []).length),
+					})
+				);
+				var replace = el('button', { text: t(APP, 'Replace with a simple origin list') });
+				replace.addEventListener('click', function () {
+					confirmThen(t(APP, 'Replace the rules set through the S3 API with one rule for these origins? It allows all methods (GET, PUT, POST, DELETE, HEAD) and all request headers, whatever the current rules restrict.'), function () {
+						saveCors(bucket.id, { enabled: true, origins: parseOrigins(textarea.value) }).then(apply);
+					});
+				});
+				details.appendChild(el('div', { children: [replace] }));
+			}
+
+			var open = origins(cors).filter(function (o) {
+				return openPatternExample(o) !== null;
+			});
+			if (open.length) {
+				details.appendChild(
+					el('p', {
+						text: t(APP, 'Warning: {origin} also matches hosts outside your domain, such as {example}.', {
+							origin: open[0],
+							example: openPatternExample(open[0]),
+						}),
+						style: 'color:var(--color-warning-text, #8a6d00); background:var(--color-warning, #fff3cd); padding:4px 8px; border-radius:4px;',
+					})
+				);
+			}
+
+			if (origins(cors).indexOf('*') !== -1) {
+				details.appendChild(
+					el('p', {
+						text: t(APP, 'Warning: * lets a page from any website read the answers of this bucket, given a key.'),
+						style: 'color:var(--color-warning-text, #8a6d00); background:var(--color-warning, #fff3cd); padding:4px 8px; border-radius:4px;',
+					})
+				);
+			}
+
+			details.appendChild(
+				el('p', {
+					text: t(APP, 'CORS lets browser apps from these origins read the answers of this bucket. Access still requires an API key.'),
+					style: 'font-size:0.9em; color:var(--color-text-maxcontrast, #767676);',
+				})
+			);
+			wrap.appendChild(details);
+		}
+
+		/** Every origin of every rule. */
+		function origins(cors) {
+			var all = [];
+			(cors.rules || []).forEach(function (rule) {
+				(rule.allowedOrigins || []).forEach(function (o) {
+					all.push(o);
+				});
+			});
+			return all;
 		}
 
 		function loadKeys(bucketId) {

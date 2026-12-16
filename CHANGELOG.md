@@ -3,6 +3,35 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com).
 
+## 1.9.0 – 2026-12-16
+
+**Bucket CORS**, so browser apps can talk SigV4 to a bucket directly. Adds a migration (two columns
+and an index on `bucket_name` on `s3api_buckets`). Off for every bucket until its owner switches it on.
+
+### Added
+- **CORS per bucket**, switched on and given a list of allowed origins in the personal settings.
+  The switch is the owner's alone: a key can change the rules within it, never turn it on.
+- **`GetBucketCors`, `PutBucketCors`, `DeleteBucketCors`** (`?cors` on a bucket) with S3's rules
+  and limits, except that the stored rules may take at most 60 KiB (S3: 64 KiB), and origins have
+  to be ASCII (punycode for IDN hosts, as browsers send them). `PutBucketCors` needs a readwrite key and, as `DeleteObjects`, a `Content-MD5` or
+  checksum bound by the signature. `?cors` on an object is still `501`.
+- **CORS preflight** (`OPTIONS`), unauthenticated and not throttled. CORS headers go on every
+  response of a CORS-enabled bucket, errors (`412`, `404`) and `HEAD` included, with `ETag` exposed
+  so conditional writes work from the browser.
+- **Settings API:** `PUT /api/v1/buckets/{id}/cors` with `enabled` and `origins` or `rules`; buckets
+  carry `cors` in every response.
+
+### Security
+- **A preflight is answered from every bucket by that name**, across users: it names no user, and
+  bucket names are unique per user only. It grants nothing — the request that follows still has to
+  be signed, and its response gets CORS headers only from the rules of the bucket it authenticated
+  for. Every refusal of a preflight is the same `403`, so it reveals nothing about buckets that do
+  not let the asking origin in. A `200` does reveal that some bucket by that name lets that origin
+  in (with a `*` rule: any origin), as do the CORS headers on a request that failed authentication.
+- A key's `PutBucketCors`/`DeleteBucketCors` only writes the rules, in one statement that also
+  checks the owner's switch: a key cannot turn CORS back on by racing the owner switching it off.
+- `Access-Control-Allow-Credentials` is never sent.
+
 ## 1.8.1 – 2026-12-04
 
 **Hardening release** after a review of 1.8.0. No migration, no new settings. None of the fixes

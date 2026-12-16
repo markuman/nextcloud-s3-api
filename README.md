@@ -254,6 +254,7 @@ JSON; errors are `{"error": "<message>"}`.
 | `GET`    | `/buckets`                             |                            | `200`, list of buckets          |
 | `POST`   | `/buckets`                             | `folderPath`, `bucketName` | `201`, the bucket               |
 | `DELETE` | `/buckets/{id}`                        |                            | `200`, `{"status": "ok"}`       |
+| `PUT`    | `/buckets/{id}/cors`                   | `enabled`, `origins`/`rules` | `200`, the bucket             |
 | `GET`    | `/buckets/{id}/keys`                   |                            | `200`, list of keys, no secrets |
 | `POST`   | `/buckets/{id}/keys`                   | `permission`, `label`      | `201`, the key **with secret**  |
 | `DELETE` | `/buckets/{id}/keys/{keyId}`           |                            | `200`, `{"status": "ok"}`       |
@@ -282,7 +283,15 @@ curl "${AUTH[@]}" -X DELETE "$NC/apps/s3_api/api/v1/buckets/16/keys/9"
 <br>
 
 **Bucket:** `id`, `userId`, `folderPath` (relative to the user's home; `GET /buckets` reports
-where the folder is *now*, after renames), `bucketName`, `createdAt` (ISO 8601).
+where the folder is *now*, after renames), `bucketName`, `createdAt` (ISO 8601), `cors`
+(`{"enabled": bool, "rules": [...] | null, "origins": [...] | null}`; `origins` is `null` when the
+rules were set through the S3 API and are more than a list of origins).
+
+**CORS** — `enabled` (boolean) is required. `origins` (list of `scheme://host[:port]` or `*`)
+replaces the rules with the one the settings page writes; `rules` (list of
+`{allowedOrigins, allowedMethods, allowedHeaders, exposeHeaders, maxAgeSeconds, id}`) sets them in
+full, `[]` deletes them. Send neither to leave the rules as they are: `enabled: false` keeps them.
+`400` for anything malformed, see [CORS](#-cors).
 
 **Key:** `id`, `bucketId`, `accessKey`, `permission`, `label` (`null` when none was given),
 `createdAt`, and `secretKey` in the response to `POST` only.
@@ -414,6 +423,8 @@ retries transient S3 errors, so the usual race resolves on its own.
 | AbortMultipartUpload     | DELETE | `?uploadId`                                               |
 | ListParts                | GET    | `?uploadId`                                               |
 | ListMultipartUploads     | GET    | `?uploads`                                                |
+| Get/Put/DeleteBucketCors | GET/PUT/DELETE | `?cors`, see [CORS](#-cors)                       |
+| CORS preflight           | OPTIONS| unauthenticated, see [CORS](#-cors)                       |
 
 `CopyObject` takes `If-Match` / `If-None-Match` on the target and `x-amz-copy-source-if-match`,
 `-if-none-match`, `-if-modified-since`, `-if-unmodified-since` on the source; `UploadPartCopy` the
@@ -422,6 +433,53 @@ latter four.
 Any other subresource (`?acl`, `?tagging`, `?lifecycle`, …) answers `NotImplemented` rather than
 being ignored — an ignored subresource would otherwise be handled as an operation on the object
 itself.
+
+---
+
+## 🌐 CORS
+
+So that a web app on another origin (say, llmchat) can talk SigV4 to a bucket straight from the
+browser, a bucket can send CORS headers. Off by default.
+
+**The owner switches it on**, per bucket, in the personal settings: *Enable CORS* plus a list of
+allowed origins, one per line. That writes one rule: all of `GET PUT POST DELETE HEAD`, any request
+header, `ETag`, `x-amz-request-id`, `x-amz-version-id`, `Content-Length`, `Content-Range` and
+`Last-Modified` exposed, preflight cached for an hour. Switching off keeps the origins.
+
+**Within that, a readwrite key can set its own rules**, as on S3:
+
+```sh
+aws s3api put-bucket-cors --bucket agent --cors-configuration file://cors.json \
+  --endpoint-url https://cloud.example.com/apps/s3_api/s3
+aws s3api get-bucket-cors --bucket agent --endpoint-url …
+aws s3api delete-bucket-cors --bucket agent --endpoint-url …
+```
+
+`PutBucketCors` and `DeleteBucketCors` answer `403 AccessDenied` while CORS is off in the settings:
+a key can never switch it on. Up to 100 rules, origins `*` or `scheme://host[:port]` with at most
+one `*` (`https://*.example.com`), ASCII only (IDN hosts as punycode, which is what browsers send),
+methods from `GET PUT POST DELETE HEAD`, at most 60 KiB of rules. The settings page shows
+such rules read-only and offers to replace them with a plain origin list. `?cors` on an object is
+`501`.
+
+**What it does and does not do:** CORS here protects no session — there are no cookies, the
+signature is in a header. It only decides which origins may *read* answers. Every request still
+needs a valid key; `Access-Control-Allow-Credentials` is never sent. Error responses (`412`, `404`,
+`403`) carry the headers too, so a browser client sees the S3 error instead of a network failure.
+
+**Preflights name no user**, and bucket names are only unique per user. A preflight is therefore
+answered from all buckets of that name with CORS on (first matching rule wins); the actual request
+is then checked against the rules of the bucket its key belongs to, and only those. A refused
+preflight is always the same `403`, whether the bucket exists or not, so it tells nothing about
+buckets that do not let the asking origin in. A `200` does tell that *some* bucket by that name lets
+that origin in — with a `*` rule, any origin — and the same goes for the CORS headers on a request
+that failed authentication. That is inherent to CORS and reaches nothing without a key.
+
+**Careful with patterns:** `https://*.example.com` is what you want; `https://app.example.com*`
+also matches `https://app.example.com.evil.net` (as on S3). The settings page warns about it.
+
+**Reverse proxy:** `OPTIONS` has to reach Nextcloud, and the proxy must not add `Access-Control-*`
+headers of its own — two `Access-Control-Allow-Origin` headers make the browser reject the response.
 
 ---
 

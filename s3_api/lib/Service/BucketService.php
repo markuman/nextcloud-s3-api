@@ -50,6 +50,47 @@ class BucketService {
 		return $buckets;
 	}
 
+	/**
+	 * Every user's buckets by this name with CORS switched on, oldest first.
+	 *
+	 * @return Bucket[]
+	 */
+	public function corsBucketsByName(string $bucketName): array {
+		return $this->bucketMapper->findCorsEnabledByName($bucketName);
+	}
+
+	/**
+	 * @throws DoesNotExistException also when it is someone else's
+	 */
+	public function getOwnedBucket(int $id, string $userId): Bucket {
+		return $this->bucketMapper->findByIdAndUser($id, $userId);
+	}
+
+	/**
+	 * The owner's change: the switch, and the rules only when given, so a
+	 * plain on/off leaves alone whatever a key set meanwhile.
+	 *
+	 * @param list<array<string, mixed>>|null $rules normalised by
+	 *        CorsService, null for none
+	 */
+	public function saveCors(Bucket $bucket, bool $enabled, bool $replaceRules, ?array $rules): Bucket {
+		$bucket->setCorsEnabled($enabled);
+		if ($replaceRules) {
+			$bucket->setCorsRules($rules === null ? null : CorsService::encode($rules));
+		}
+		return $this->bucketMapper->update($bucket);
+	}
+
+	/**
+	 * A key's change: the rules only, and only while the owner has CORS on.
+	 *
+	 * @param list<array<string, mixed>>|null $rules
+	 * @return bool false when CORS is off
+	 */
+	public function saveCorsRulesIfEnabled(Bucket $bucket, ?array $rules): bool {
+		return $this->bucketMapper->updateCorsRulesIfEnabled($bucket->getId(), $rules === null ? null : CorsService::encode($rules));
+	}
+
 	public function getBucketByName(string $userId, string $bucketName): ?Bucket {
 		try {
 			return $this->bucketMapper->findByUserAndName($userId, $bucketName);

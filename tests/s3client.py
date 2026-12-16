@@ -148,6 +148,12 @@ class S3Client:
 
     # -- convenience ----------------------------------------------------------
 
+    def options(self, bucket=None, key=None, headers=None):
+        """An unsigned request, as a browser sends its CORS preflight."""
+        h = {"Host": self.host}
+        h.update(headers or {})
+        return self.send("OPTIONS", self.uri(bucket, key), b"", h)
+
     def put(self, bucket, key, body=b"", **kw):
         return self.request("PUT", bucket, key, body, **kw)
 

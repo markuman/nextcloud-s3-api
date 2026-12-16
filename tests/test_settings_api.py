@@ -208,3 +208,98 @@ def test_app_password_without_file_access_is_refused(make_user, occ, sql, base_u
 
     full = app_password("files", True)
     assert full.api("POST", f"/buckets/{bucket['id']}/keys", {"permission": "readwrite"}).status == 201
+
+
+# ---- cors -------------------------------------------------------------------
+
+def test_cors_defaults_off(nc, folder):
+    b = nc.create_bucket("/" + folder, name())
+    assert b["cors"] == {"enabled": False, "rules": None, "origins": []}
+
+
+def test_cors_toggle_and_origins(nc, folder):
+    b = nc.create_bucket("/" + folder, name())
+    r = nc.api("PUT", f"/buckets/{b['id']}/cors", {"enabled": True, "origins": ["https://a.example", " https://b.example:8443 "]})
+    assert r.status == 200, r.body
+    cors = r.json()["cors"]
+    assert cors["enabled"] is True
+    assert cors["origins"] == ["https://a.example", "https://b.example:8443"]
+    (rule,) = cors["rules"]
+    assert rule["allowedMethods"] == ["GET", "PUT", "POST", "DELETE", "HEAD"]
+    assert rule["allowedHeaders"] == ["*"]
+    assert "ETag" in rule["exposeHeaders"]
+    assert rule["maxAgeSeconds"] == 3600
+
+    listed = {x["id"]: x for x in nc.api("GET", "/buckets").json()}
+    assert listed[b["id"]]["cors"] == cors
+
+
+def test_cors_disable_keeps_the_rules(nc, folder):
+    b = nc.create_bucket("/" + folder, name())
+    nc.api("PUT", f"/buckets/{b['id']}/cors", {"enabled": True, "origins": ["https://a.example"]})
+    r = nc.api("PUT", f"/buckets/{b['id']}/cors", {"enabled": False})
+    assert r.status == 200
+    assert r.json()["cors"]["enabled"] is False
+    assert r.json()["cors"]["origins"] == ["https://a.example"]
+    r = nc.api("PUT", f"/buckets/{b['id']}/cors", {"enabled": True})
+    assert r.json()["cors"]["origins"] == ["https://a.example"]
+
+
+def test_cors_enabled_without_origins(nc, folder):
+    b = nc.create_bucket("/" + folder, name())
+    r = nc.api("PUT", f"/buckets/{b['id']}/cors", {"enabled": True, "origins": []})
+    assert r.status == 200
+    assert r.json()["cors"] == {"enabled": True, "rules": None, "origins": []}
+
+
+def test_cors_origin_forms(nc, folder):
+    """Any scheme (app shells), punycode, ports, wildcard port."""
+    b = nc.create_bucket("/" + folder, name())
+    origins = ["tauri://localhost", "capacitor://localhost", "https://xn--mnchen-3ya.de",
+               "http://localhost:5173", "https://host:*"]
+    r = nc.api("PUT", f"/buckets/{b['id']}/cors", {"enabled": True, "origins": origins})
+    assert r.status == 200, r.body
+    assert r.json()["cors"]["origins"] == origins
+
+
+def test_cors_full_rules(nc, folder):
+    b = nc.create_bucket("/" + folder, name())
+    rules = [{"allowedOrigins": ["https://*.example.de"], "allowedMethods": ["GET"], "maxAgeSeconds": 5}]
+    r = nc.api("PUT", f"/buckets/{b['id']}/cors", {"enabled": True, "rules": rules})
+    assert r.status == 200, r.body
+    cors = r.json()["cors"]
+    assert cors["rules"][0]["allowedOrigins"] == ["https://*.example.de"]
+    # Not what the page would write: shown read-only there.
+    assert cors["origins"] is None
+
+
+@pytest.mark.parametrize("payload", [
+    {"enabled": "yes"},
+    {"origins": ["https://a.example"]},
+    {"enabled": True, "origins": "https://a.example"},
+    {"enabled": True, "origins": [1]},
+    {"enabled": True, "origins": ["https://a.example/path"]},
+    {"enabled": True, "origins": ["a.example"]},
+    {"enabled": True, "origins": ["https://*.*.example"]},
+    {"enabled": True, "origins": ["https://m\u00fcnchen.de"]},
+    {"enabled": True, "origins": ["https://a.example?x"]},
+    {"enabled": True, "origins": ["https://user@a.example"]},
+    {"enabled": True, "rules": {"a": 1}},
+    {"enabled": True, "rules": [{"allowedOrigins": ["*"], "allowedMethods": ["PATCH"]}]},
+    {"enabled": True, "rules": [{"allowedOrigins": ["*"], "allowedMethods": ["GET"], "maxAgeSeconds": "5"}]},
+    {"enabled": True, "rules": [{"allowedOrigins": ["*"]}]},
+    {"enabled": True, "origins": ["*"], "rules": []},
+])
+def test_cors_bad_input_is_a_client_error(nc, folder, payload):
+    b = nc.create_bucket("/" + folder, name())
+    r = nc.api("PUT", f"/buckets/{b['id']}/cors", payload)
+    assert r.status == 400, (payload, r.status, r.body)
+    assert "error" in r.json()
+
+
+def test_cors_of_another_users_bucket(nc, nc_bob, folder):
+    b = nc.create_bucket("/" + folder, name())
+    r = nc_bob.api("PUT", f"/buckets/{b['id']}/cors", {"enabled": True, "origins": ["*"]})
+    assert r.status == 404
+    listed = {x["id"]: x for x in nc.api("GET", "/buckets").json()}
+    assert listed[b["id"]]["cors"]["enabled"] is False

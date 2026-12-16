@@ -4,11 +4,14 @@ declare(strict_types=1);
 
 namespace OCA\S3Api\Controller;
 
+use OCA\S3Api\Db\Bucket;
 use OCA\S3Api\Http\S3HeartbeatResponse;
 use OCA\S3Api\Http\S3ObjectResponse;
 use OCA\S3Api\Service\BodyHash;
 use OCA\S3Api\Service\BucketService;
 use OCA\S3Api\Service\ChunkSignatureVerifier;
+use OCA\S3Api\Service\CorsConfigException;
+use OCA\S3Api\Service\CorsService;
 use OCA\S3Api\Service\EtagService;
 use OCA\S3Api\Service\KeyRules;
 use OCA\S3Api\Service\MultipartService;
@@ -123,6 +126,13 @@ class S3Controller extends Controller {
 	 */
 	private array $query = [];
 
+	/**
+	 * The bucket the request authenticated for and addressed, once
+	 * dispatch() has established both: its CORS rules, and only its, apply
+	 * to the response. Request state like $chunkVerifier.
+	 */
+	private ?Bucket $resolvedBucket = null;
+
 	public function __construct(
 		string $appName,
 		IRequest $request,
@@ -205,6 +215,67 @@ class S3Controller extends Controller {
 		return $this->handleRequest();
 	}
 
+	/**
+	 * CORS preflight. Unauthenticated by nature, so not throttled: every
+	 * browser request across origins starts with one.
+	 *
+	 * Bucket names are unique per user only, and the preflight names no
+	 * user. So the rules of every bucket by that name with CORS switched on
+	 * are asked, oldest bucket first, and the first rule that allows the
+	 * request answers. That is safe because a preflight grants nothing: the
+	 * request that follows still needs a signature, and its response is
+	 * checked against the rules of the bucket it authenticated for alone
+	 * (addCorsHeaders()). At worst a browser sends a request that then
+	 * cannot read its answer.
+	 *
+	 * Every refusal is the same 403, whether the bucket does not exist, has
+	 * CORS off or no rule allows the request, so a refusal tells nothing
+	 * about which bucket names exist. A 200 does tell that some bucket by
+	 * that name lets this origin in -- for a `*` rule, any origin. That is
+	 * what CORS is: the rules are public by design, and nothing is reached
+	 * without a key.
+	 */
+	#[PublicPage]
+	#[NoCSRFRequired]
+	public function handleOptions(): Response {
+		$bucketName = $this->bucketNameOf($this->requestedPath());
+		$origin = (string)$this->request->getHeader('Origin');
+		$method = (string)$this->request->getHeader('Access-Control-Request-Method');
+		$requestHeaders = CorsService::parseRequestHeaders((string)$this->request->getHeader('Access-Control-Request-Headers'));
+
+		$rule = null;
+		if ($bucketName !== null && $origin !== '' && $method !== '') {
+			try {
+				$rule = $this->matchAnyBucket($bucketName, $origin, $method, $requestHeaders);
+			} catch (\Throwable $e) {
+				// Same 403 as any refusal, not the framework's HTML 500.
+				$this->logger->error('Could not evaluate the CORS rules', ['app' => 's3_api', 'exception' => $e]);
+			}
+		}
+
+		if ($rule === null) {
+			$response = $this->errorResponse(
+				'AccessForbidden',
+				'CORSResponse: This CORS request is not allowed. This is usually because the evaluation of Origin, request method / Access-Control-Request-Method or Access-Control-Request-Headers are not whitelisted by the resource\'s CORS spec.',
+				'',
+				Http::STATUS_FORBIDDEN,
+			);
+		} else {
+			$response = new DataDisplayResponse('', Http::STATUS_OK);
+			foreach (CorsService::preflightHeaders($rule, $origin, $requestHeaders) as $name => $value) {
+				$response->addHeader($name, $value);
+			}
+		}
+		$response->addHeader('Vary', CorsService::VARY_PREFLIGHT);
+		return $response;
+	}
+
+	#[PublicPage]
+	#[NoCSRFRequired]
+	public function handleOptionsRoot(): Response {
+		return $this->handleOptions();
+	}
+
 	private function handleRequest(): Response {
 		$requested = $this->requestedPath();
 		// For the error responses' <Resource>.
@@ -214,6 +285,9 @@ class S3Controller extends Controller {
 		} catch (\Throwable $e) {
 			$response = $this->exceptionResponse($e, '/' . $path);
 		}
+
+		// Before the HEAD stripping below, which copies the headers.
+		$this->addCorsHeaders($response, $requested);
 
 		// A client that got its secret wrong for a while, and now has it
 		// right, should not keep paying for that until the attempts age
@@ -249,6 +323,84 @@ class S3Controller extends Controller {
 		}
 
 		return $response;
+	}
+
+	/**
+	 * The bucket a request path names, or null for the endpoint itself and
+	 * for a path requestedPath() could not account for.
+	 */
+	private function bucketNameOf(?string $path): ?string {
+		if ($path === null || $path === '') {
+			return null;
+		}
+		$slash = strpos($path, '/');
+		return $slash === false ? $path : substr($path, 0, $slash);
+	}
+
+	/**
+	 * The first rule of any user's CORS-enabled bucket by this name that
+	 * allows the request. See handleOptions() for why that is enough.
+	 *
+	 * @param list<string> $requestHeaders
+	 * @return array<string, mixed>|null
+	 */
+	private function matchAnyBucket(string $bucketName, string $origin, string $method, array $requestHeaders): ?array {
+		foreach ($this->bucketService->corsBucketsByName($bucketName) as $bucket) {
+			$rule = CorsService::match($bucket->getCorsRuleList() ?? [], $origin, $method, $requestHeaders);
+			if ($rule !== null) {
+				return $rule;
+			}
+		}
+		return null;
+	}
+
+	/**
+	 * CORS headers on the answer to an actual request, error or not -- a
+	 * browser client needs to read a 412 or a 404 just as much.
+	 *
+	 * Once dispatch() resolved the bucket for an authenticated request,
+	 * only that bucket's rules apply, and only with CORS switched on.
+	 * Before that -- a bad signature, a bucket the key does not reach -- the
+	 * request is answered as a preflight would be, so the client sees the
+	 * S3 error instead of an opaque network failure.
+	 *
+	 * `Vary: Origin` goes on every response for a bucket, CORS or not, with
+	 * an Origin or without: it is never wrong, and setting it only where
+	 * CORS is on would tell who has it on.
+	 */
+	private function addCorsHeaders(Response $response, ?string $path): void {
+		$bucketName = $this->bucketNameOf($path);
+		if ($bucketName === null) {
+			return;
+		}
+		$response->addHeader('Vary', CorsService::VARY_ACTUAL);
+
+		$origin = (string)$this->request->getHeader('Origin');
+		if ($origin === '') {
+			return;
+		}
+		$method = $this->request->getMethod();
+
+		try {
+			if ($this->resolvedBucket !== null) {
+				$rule = $this->resolvedBucket->isCorsEnabled()
+					? CorsService::match($this->resolvedBucket->getCorsRuleList() ?? [], $origin, $method, [])
+					: null;
+			} else {
+				$rule = $this->matchAnyBucket($bucketName, $origin, $method, []);
+			}
+		} catch (\Throwable $e) {
+			// The response itself is fine; without the headers the browser
+			// will not hand it over, which is the safe way to fail.
+			$this->logger->error('Could not evaluate the CORS rules', ['app' => 's3_api', 'exception' => $e]);
+			return;
+		}
+
+		if ($rule !== null) {
+			foreach (CorsService::responseHeaders($rule, $origin) as $name => $value) {
+				$response->addHeader($name, $value);
+			}
+		}
 	}
 
 	/**
@@ -339,21 +491,26 @@ class S3Controller extends Controller {
 			$objectKey = substr($path, $slashPos + 1);
 		}
 
+		// A key reaches exactly one bucket. Any other name gets the same answer
+		// whether or not the owner has a bucket by that name: telling the two
+		// apart would let a key enumerate its owner's other buckets, which
+		// ListBuckets deliberately does not reveal.
+		//
+		// Before the key checks: from here on only this bucket's CORS rules
+		// apply to the response, an error about the key included, never
+		// those of another user's bucket by the same name.
+		$bucket = $this->bucketService->getBucketByName($userId, $bucketName);
+		if ($bucket === null || $auth['bucketId'] !== $bucket->getId()) {
+			return $this->errorResponse('NoSuchBucket', 'The specified bucket does not exist', '/' . $bucketName, Http::STATUS_NOT_FOUND);
+		}
+		$this->resolvedBucket = $bucket;
+
 		if (strlen($objectKey) > KeyRules::MAX_KEY_BYTES) {
 			return $this->errorResponse('KeyTooLongError', 'Your key is too long', '/' . $bucketName, Http::STATUS_BAD_REQUEST);
 		}
 
 		if ($objectKey !== '' && !$this->isUsableKey($objectKey)) {
 			return $this->errorResponse('InvalidArgument', 'The specified key is not valid', '/' . $bucketName . '/' . $objectKey, Http::STATUS_BAD_REQUEST);
-		}
-
-		// A key reaches exactly one bucket. Any other name gets the same answer
-		// whether or not the owner has a bucket by that name: telling the two
-		// apart would let a key enumerate its owner's other buckets, which
-		// ListBuckets deliberately does not reveal.
-		$bucket = $this->bucketService->getBucketByName($userId, $bucketName);
-		if ($bucket === null || $auth['bucketId'] !== $bucket->getId()) {
-			return $this->errorResponse('NoSuchBucket', 'The specified bucket does not exist', '/' . $bucketName, Http::STATUS_NOT_FOUND);
 		}
 
 		// By the folder's file id, not its path: see BucketService.
@@ -389,8 +546,10 @@ class S3Controller extends Controller {
 
 		// Subresources have to be recognised explicitly. Falling through to the
 		// default handler would answer a request for, say, ?versioning with an
-		// object listing, which clients then misparse.
-		foreach (['uploads', 'delete', 'location', 'versioning'] as $known) {
+		// object listing, which clients then misparse. `cors` is handled
+		// here, on the bucket; on an object it stays NotImplemented, through
+		// unsupportedSubresource().
+		foreach (['uploads', 'delete', 'location', 'versioning', 'cors'] as $known) {
 			if (!array_key_exists($known, $query)) {
 				continue;
 			}
@@ -400,6 +559,9 @@ class S3Controller extends Controller {
 				$known === 'delete' && $method === 'POST' => $this->deleteObjects($bucketFolder, $bucketName, $permission),
 				$known === 'location' && $method === 'GET' => $this->xmlResponse($this->responseBuilder->locationXml()),
 				$known === 'versioning' && $method === 'GET' => $this->xmlResponse($this->responseBuilder->versioningXml()),
+				$known === 'cors' && $method === 'GET' => $this->getBucketCors($bucket, $resource),
+				$known === 'cors' && $method === 'PUT' => $this->putBucketCors($bucket, $resource, $permission),
+				$known === 'cors' && $method === 'DELETE' => $this->deleteBucketCors($bucket, $resource, $permission),
 				default => $this->errorResponse('MethodNotAllowed', 'Method not allowed', $resource, Http::STATUS_METHOD_NOT_ALLOWED),
 			};
 		}
@@ -1022,14 +1184,15 @@ class S3Controller extends Controller {
 	 * replayed with another body, naming other keys to delete.
 	 *
 	 * @param bool $checksumsDescribeBody see PayloadIntegrity::verify()
+	 * @param int $maxBytes largest body accepted
 	 * @return \SimpleXMLElement|null null when the body is not acceptable XML
 	 * @throws S3AuthException
 	 */
-	private function readXmlBody(bool $mustBeBound, bool $checksumsDescribeBody): ?\SimpleXMLElement {
+	private function readXmlBody(bool $mustBeBound, bool $checksumsDescribeBody, int $maxBytes = self::MAX_XML_BODY_BYTES): ?\SimpleXMLElement {
 		$hash = new BodyHash(PayloadIntegrity::algorithms($this->request, $checksumsDescribeBody));
 		$trailers = [];
 		try {
-			$body = $this->requestBody->toString($this->request, self::MAX_XML_BODY_BYTES, $this->chunkVerifier, $hash, $trailers);
+			$body = $this->requestBody->toString($this->request, $maxBytes, $this->chunkVerifier, $hash, $trailers);
 		} catch (S3AuthException $e) {
 			if ($e->getS3Code() === 'EntityTooLarge') {
 				throw new S3AuthException('MaxMessageLengthExceeded', 'Your request was too big', Http::STATUS_BAD_REQUEST);
@@ -2103,6 +2266,89 @@ class S3Controller extends Controller {
 		return $this->xmlResponse(
 			$this->responseBuilder->deleteResultXml($quiet ? [] : $deleted, $errors),
 		);
+	}
+
+	// ---- bucket cors -------------------------------------------------------
+
+	private const CORS_DISABLED_MESSAGE = 'CORS is disabled for this bucket in the Nextcloud settings';
+
+	/**
+	 * GetBucketCors. Any key of the bucket may read the rules: they are
+	 * what every browser sees in the preflight anyway.
+	 */
+	private function getBucketCors(Bucket $bucket, string $resource): Response {
+		$rules = $bucket->getCorsRuleList();
+		if (!$bucket->isCorsEnabled() || $rules === null) {
+			return $this->errorResponse('NoSuchCORSConfiguration', 'The CORS configuration does not exist', $resource, Http::STATUS_NOT_FOUND);
+		}
+		return $this->xmlResponse($this->responseBuilder->corsConfigurationXml($rules));
+	}
+
+	/**
+	 * PutBucketCors. Only within the switch the owner flipped in the
+	 * settings: a key can change the rules, never turn CORS on.
+	 */
+	private function putBucketCors(Bucket $bucket, string $resource, string $permission): Response {
+		if ($permission !== 'readwrite') {
+			return $this->errorResponse('AccessDenied', 'Write access denied', $resource, Http::STATUS_FORBIDDEN);
+		}
+		if (!$bucket->isCorsEnabled()) {
+			return $this->errorResponse('AccessDenied', self::CORS_DISABLED_MESSAGE, $resource, Http::STATUS_FORBIDDEN);
+		}
+
+		try {
+			// Content-MD5 or a checksum, signed, as for DeleteObjects: S3
+			// requires one here too, and it keeps a captured request from
+			// being replayed with other rules.
+			$doc = $this->readXmlBody(true, true, CorsService::MAX_CONFIG_BYTES);
+		} catch (S3AuthException $e) {
+			return $this->errorResponse($e->getS3Code(), $e->getMessage(), $resource, $e->getHttpStatus());
+		}
+		if ($doc === null) {
+			return $this->errorResponse('MalformedXML', 'The XML you provided was not well-formed', $resource, Http::STATUS_BAD_REQUEST);
+		}
+
+		try {
+			$rules = CorsService::parseXml($doc);
+		} catch (CorsConfigException $e) {
+			return $this->errorResponse($e->getS3Code(), $e->getMessage(), $resource, Http::STATUS_BAD_REQUEST);
+		}
+
+		if (!$this->bucketService->saveCorsRulesIfEnabled($bucket, $rules)) {
+			// The owner switched CORS off while this request was under way.
+			return $this->errorResponse('AccessDenied', self::CORS_DISABLED_MESSAGE, $resource, Http::STATUS_FORBIDDEN);
+		}
+		$this->auditCors('S3 bucket "%s": CORS rules set with access key "%s"', $bucket);
+
+		return new DataDisplayResponse('', Http::STATUS_OK);
+	}
+
+	/**
+	 * DeleteBucketCors: drops the rules, leaves the owner's switch alone.
+	 */
+	private function deleteBucketCors(Bucket $bucket, string $resource, string $permission): Response {
+		if ($permission !== 'readwrite') {
+			return $this->errorResponse('AccessDenied', 'Write access denied', $resource, Http::STATUS_FORBIDDEN);
+		}
+		if (!$bucket->isCorsEnabled()) {
+			return $this->errorResponse('AccessDenied', self::CORS_DISABLED_MESSAGE, $resource, Http::STATUS_FORBIDDEN);
+		}
+
+		if (!$this->bucketService->saveCorsRulesIfEnabled($bucket, null)) {
+			return $this->errorResponse('AccessDenied', self::CORS_DISABLED_MESSAGE, $resource, Http::STATUS_FORBIDDEN);
+		}
+		$this->auditCors('S3 bucket "%s": CORS rules deleted with access key "%s"', $bucket);
+
+		return new DataDisplayResponse('', Http::STATUS_NO_CONTENT);
+	}
+
+	private function auditCors(string $message, Bucket $bucket): void {
+		$parameters = [
+			'bucket' => $bucket->getBucketName(),
+			'accessKey' => $this->accessKey,
+		];
+		$this->logger->info(vsprintf($message, array_values($parameters)), ['app' => 's3_api', 'userId' => $bucket->getUserId()] + $parameters);
+		$this->eventDispatcher->dispatchTyped(new CriticalActionPerformedEvent($message, $parameters));
 	}
 
 	/**

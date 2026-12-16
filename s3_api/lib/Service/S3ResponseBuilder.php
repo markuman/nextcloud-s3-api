@@ -281,6 +281,33 @@ class S3ResponseBuilder {
 			. '<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"></VersioningConfiguration>';
 	}
 
+	/**
+	 * GetBucketCors.
+	 *
+	 * @param list<array<string, mixed>> $rules as CorsService normalises them
+	 */
+	public function corsConfigurationXml(array $rules): string {
+		$xml = '<?xml version="1.0" encoding="UTF-8"?>';
+		$xml .= '<CORSConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">';
+		foreach ($rules as $rule) {
+			$xml .= '<CORSRule>';
+			if (isset($rule['id'])) {
+				$xml .= '<ID>' . $this->escape($rule['id']) . '</ID>';
+			}
+			foreach (['allowedHeaders' => 'AllowedHeader', 'allowedMethods' => 'AllowedMethod', 'allowedOrigins' => 'AllowedOrigin', 'exposeHeaders' => 'ExposeHeader'] as $field => $element) {
+				foreach ($rule[$field] as $value) {
+					$xml .= '<' . $element . '>' . $this->escape($value) . '</' . $element . '>';
+				}
+			}
+			if ($rule['maxAgeSeconds'] !== null) {
+				$xml .= '<MaxAgeSeconds>' . (int)$rule['maxAgeSeconds'] . '</MaxAgeSeconds>';
+			}
+			$xml .= '</CORSRule>';
+		}
+		$xml .= '</CORSConfiguration>';
+		return $xml;
+	}
+
 	public function errorXml(string $code, string $message, string $resource = '', string $requestId = ''): string {
 		$xml = '<?xml version="1.0" encoding="UTF-8"?>';
 		$xml .= '<Error>';

@@ -7,6 +7,8 @@ namespace OCA\S3Api\Controller;
 use OCA\S3Api\Service\ApiKeyService;
 use OCA\S3Api\Service\BucketConflictException;
 use OCA\S3Api\Service\BucketService;
+use OCA\S3Api\Service\CorsConfigException;
+use OCA\S3Api\Service\CorsService;
 use OCP\AppFramework\Controller;
 use OCP\AppFramework\Db\DoesNotExistException;
 use OCP\AppFramework\Http;
@@ -143,6 +145,64 @@ class SettingsApiController extends Controller {
 		} catch (DoesNotExistException) {
 			return new JSONResponse(['error' => 'Bucket not found'], Http::STATUS_NOT_FOUND);
 		}
+	}
+
+	/**
+	 * Switch CORS on or off for a bucket, and set its rules: either from a
+	 * list of origins (`origins`, what the settings page sends) or as full
+	 * rules (`rules`, as CorsService normalises them). Neither leaves the
+	 * rules as they are, so switching off and on again loses nothing.
+	 */
+	#[NoAdminRequired]
+	public function updateCors(int $id): JSONResponse {
+		$refused = $this->refuseWithoutFilesystem();
+		if ($refused !== null) {
+			return $refused;
+		}
+
+		$enabled = $this->request->getParam('enabled');
+		$origins = $this->request->getParam('origins');
+		$rules = $this->request->getParam('rules');
+
+		if (!is_bool($enabled)) {
+			return new JSONResponse(['error' => 'enabled must be true or false'], Http::STATUS_BAD_REQUEST);
+		}
+		if ($origins !== null && $rules !== null) {
+			return new JSONResponse(['error' => 'Send origins or rules, not both'], Http::STATUS_BAD_REQUEST);
+		}
+
+		try {
+			$bucket = $this->bucketService->getOwnedBucket($id, (string)$this->userId);
+		} catch (DoesNotExistException) {
+			return new JSONResponse(['error' => 'Bucket not found'], Http::STATUS_NOT_FOUND);
+		}
+
+		$before = $bucket->getCorsRuleList();
+		$newRules = $before;
+		$replaceRules = $origins !== null || $rules !== null;
+		try {
+			if ($origins !== null) {
+				$rule = CorsService::defaultRuleForOrigins($origins);
+				$newRules = $rule === null ? null : [$rule];
+			} elseif ($rules !== null) {
+				$newRules = $rules === [] ? null : CorsService::normalizeRules($rules);
+			}
+		} catch (CorsConfigException $e) {
+			return new JSONResponse(['error' => $e->getMessage()], Http::STATUS_BAD_REQUEST);
+		}
+
+		$wasEnabled = $bucket->isCorsEnabled();
+		$bucket = $this->bucketService->saveCors($bucket, $enabled, $replaceRules, $newRules);
+
+		$parameters = ['bucket' => $bucket->getBucketName(), 'user' => (string)$this->userId];
+		if ($enabled !== $wasEnabled) {
+			$this->audit($enabled ? 'S3 bucket "%s": CORS enabled by user "%s"' : 'S3 bucket "%s": CORS disabled by user "%s"', $parameters);
+		}
+		if ($replaceRules && $newRules !== $before) {
+			$this->audit('S3 bucket "%s": CORS rules changed by user "%s"', $parameters);
+		}
+
+		return new JSONResponse($bucket->jsonSerialize());
 	}
 
 	#[NoAdminRequired]
