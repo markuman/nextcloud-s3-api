@@ -7,6 +7,7 @@ the tests fake that state in the database and let the real code act on it.
 import hashlib
 import json
 import time
+import unicodedata
 
 import pytest
 from botocore.exceptions import ClientError
@@ -26,7 +27,8 @@ def lock_key(sql, env, key):
     as the bucket folder's file cache row has it -- storage and path there."""
     row = sql("SELECT f.storage, f.path FROM oc_filecache f JOIN oc_s3api_buckets b ON b.folder_id = f.fileid"
               " WHERE b.id = ?", env.main.id)[0]
-    return hashlib.sha256(f"{row['storage']}:{row['path']}/{key}".encode()).hexdigest()
+    name = f"{row['storage']}:{row['path']}/{key}"
+    return hashlib.sha256(unicodedata.normalize("NFC", name).casefold().encode()).hexdigest()
 
 
 def test_cleanup_job(boto, s3, nc, env, sql, run_cleanup, bucket, prefix):
@@ -108,12 +110,12 @@ def test_held_lock_holds_off_conditional_writes(s3, nc, env, sql, bucket, prefix
         assert r.status == 503
         assert r.error_code == "SlowDown"
         assert 2.5 <= time.monotonic() - started < 8
-        assert s3.get(bucket, key).status == 404
-
-        # Only conditional writes take the lock.
-        assert s3.put(bucket, key, b"y").status == 200
+        # Reads and every write wait for it too.
+        assert s3.get(bucket, key).status == 503
     finally:
         sql("DELETE FROM oc_s3api_locks WHERE lock_key = ?", lk)
+    assert s3.get(bucket, key).status == 404
+    assert s3.put(bucket, key, b"y").status == 200
 
     etag = s3.head(bucket, key).etag
     assert s3.put(bucket, key, b"z", headers={"If-Match": etag}).status == 200

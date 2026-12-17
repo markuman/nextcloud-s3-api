@@ -14,6 +14,12 @@ use OCP\Files\NotPermittedException;
 
 class S3ResponseBuilder {
 
+	/**
+	 * The ETag of an object on a view-only share: fixed, derived from
+	 * nothing on the storage, so it confirms no guess about the content.
+	 */
+	public const VIEW_ONLY_ETAG = '0-0';
+
 	/** S3 never returns more than this, whatever the client asks for. */
 	private const MAX_KEYS_LIMIT = 1000;
 
@@ -22,6 +28,14 @@ class S3ResponseBuilder {
 	 * withEtags().
 	 */
 	private const LISTING_HASH_BUDGET_BYTES = 256 * 1024 * 1024;
+
+	/**
+	 * Folder listings one page may spend telling empty folders from common
+	 * prefixes. See hasObject().
+	 */
+	private const HAS_OBJECT_BUDGET = 1000;
+
+	private int $hasObjectBudget = self::HAS_OBJECT_BUDGET;
 
 	public function __construct(
 		private EtagService $etagService,
@@ -160,7 +174,9 @@ class S3ResponseBuilder {
 		int $partNumberMarker,
 		int $maxParts,
 		bool $truncated,
+		?int $nextMarker = null,
 	): string {
+		$nextMarker ??= $parts === [] ? null : $parts[array_key_last($parts)]['number'];
 		$xml = '<?xml version="1.0" encoding="UTF-8"?>';
 		$xml .= '<ListPartsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">';
 		$xml .= '<Bucket>' . $this->escape($bucketName) . '</Bucket>';
@@ -168,8 +184,8 @@ class S3ResponseBuilder {
 		$xml .= '<UploadId>' . $this->escape($uploadId) . '</UploadId>';
 		$xml .= '<StorageClass>STANDARD</StorageClass>';
 		$xml .= '<PartNumberMarker>' . $partNumberMarker . '</PartNumberMarker>';
-		if ($truncated && $parts !== []) {
-			$xml .= '<NextPartNumberMarker>' . $parts[array_key_last($parts)]['number'] . '</NextPartNumberMarker>';
+		if ($truncated && $nextMarker !== null) {
+			$xml .= '<NextPartNumberMarker>' . $nextMarker . '</NextPartNumberMarker>';
 		}
 		$xml .= '<MaxParts>' . $maxParts . '</MaxParts>';
 		$xml .= '<IsTruncated>' . ($truncated ? 'true' : 'false') . '</IsTruncated>';
@@ -345,6 +361,10 @@ class S3ResponseBuilder {
 	): array {
 		$objects = [];
 		$commonPrefixes = [];
+		$this->hasObjectBudget = self::HAS_OBJECT_BUDGET;
+		if ($maxKeys === 0) {
+			return ['objects' => [], 'commonPrefixes' => [], 'truncated' => false, 'next' => null];
+		}
 
 		// Jump straight to the deepest folder the prefix pins down, so a prefix
 		// like "repos/acme/" does not walk every sibling. A prefix with no
@@ -442,8 +462,12 @@ class S3ResponseBuilder {
 		try {
 			$children = $folder->getDirectoryListing();
 		} catch (NotFoundException) {
+			// Gone since its parent was listed.
 			return;
 		}
+		// Anything else -- a folder this user may not list, an access
+		// control rule -- fails the request: an empty answer would claim a
+		// complete listing without the objects in that folder.
 
 		// Drop what this page cannot contain before sorting: entries outside
 		// the prefix, and everything a previous page already returned. A
@@ -508,7 +532,20 @@ class S3ResponseBuilder {
 					$rest = substr($folderPrefix, strlen($prefix));
 					$cut = strpos($rest, $delimiter);
 					if ($cut !== false) {
-						// Roll the whole subtree up into a single common prefix.
+						// Roll the whole subtree up into a single common prefix
+						// -- if it holds an object at all: S3 has no folders,
+						// and an empty one is no prefix of any key. Asked only
+						// for a prefix this page would report, so a prefix a
+						// previous page ended on spends none of the budget.
+						$cp = $prefix . substr($rest, 0, $cut + strlen($delimiter));
+						if (isset($commonPrefixes[$cp]) || !$this->wouldRollUp($cp, $after)) {
+							continue;
+						}
+						// A marker inside the prefix (`start-after=a/z` for
+						// `a/`): only keys after it count.
+						if (!$this->hasObject($node, $folderPrefix, $after)) {
+							continue;
+						}
 						if ($this->rollUp($prefix . substr($rest, 0, $cut + strlen($delimiter)), $after, $maxKeys, $objects, $commonPrefixes)) {
 							return;
 						}
@@ -564,6 +601,101 @@ class S3ResponseBuilder {
 	}
 
 	/**
+	 * Whether a folder holds, at any depth, a file a key can name.
+	 *
+	 * Asked once per common prefix, so it has to be cheap: a folder whose
+	 * size is above 0 holds bytes, and is taken as holding an object without
+	 * a listing -- so is one the walk below runs out of budget on. Only
+	 * folders of size 0 or unknown (-1, not scanned) are looked into,
+	 * breadth first, files before subfolders, at most HAS_OBJECT_BUDGET
+	 * folder listings per page (see collect()). Wrong in the rare case of a
+	 * folder whose only files no key can name, which then shows as a
+	 * prefix with nothing under it, as up to 1.8.
+	 *
+	 * With a marker inside the folder (`$after` starts with `$folderKey`),
+	 * only keys after it count: the size says nothing then, and folders
+	 * wholly before the marker are skipped. Out of budget the answer is the
+	 * same as without: yes.
+	 *
+	 * @param string $folderKey the folder's key, with its trailing slash
+	 */
+	private function hasObject(Folder $folder, string $folderKey = '', string $after = ''): bool {
+		if ($after !== '' && !str_starts_with($after, $folderKey)) {
+			// Wholly before the marker -- a delimiter other than `/` can
+			// make the prefix shorter than the folder -- or wholly after.
+			if (strcmp($folderKey, $after) < 0) {
+				return false;
+			}
+			$after = '';
+		}
+		if ($after === '') {
+			try {
+				if ($folder->getSize() > 0) {
+					return true;
+				}
+			} catch (\Throwable) {
+				// Unknown: look.
+			}
+		}
+
+		$queue = new \SplQueue();
+		$queue->enqueue([$folder, $folderKey]);
+		while (!$queue->isEmpty()) {
+			// Out of budget: taken for holding objects. A prefix too many
+			// rather than a prefix missing.
+			if ($this->hasObjectBudget <= 0) {
+				return true;
+			}
+			$this->hasObjectBudget--;
+
+			/** @var array{Folder, string} $entry */
+			$entry = $queue->dequeue();
+			[$current, $currentKey] = $entry;
+			try {
+				$children = $current->getDirectoryListing();
+			} catch (NotFoundException) {
+				continue;
+			}
+			// Anything else fails the listing, as in walk(): a folder this
+			// user may not list is no empty one.
+
+			foreach ($children as $node) {
+				if (!KeyRules::isPlainSegment($node->getName())) {
+					continue;
+				}
+				$key = $currentKey . $node->getName();
+				if ($node instanceof File) {
+					if ($after === '' || strcmp($key, $after) > 0) {
+						return true;
+					}
+					continue;
+				}
+				if ($node instanceof Folder) {
+					$key .= '/';
+					// Wholly before the marker: nothing in it counts.
+					if ($after !== '' && strcmp($key, $after) < 0 && !str_starts_with($after, $key)) {
+						continue;
+					}
+					// Never more queued than could still be listed; more
+					// would end out of budget, so that answer is now.
+					if ($queue->count() >= $this->hasObjectBudget) {
+						return true;
+					}
+					$queue->enqueue([$node, $key]);
+				}
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Whether rollUp() would record `$cp` after `$after`.
+	 */
+	private function wouldRollUp(string $cp, string $after): bool {
+		return $after === '' || strcmp($cp, $after) > 0 || ($after !== $cp && str_starts_with($after, $cp));
+	}
+
+	/**
 	 * Record a common prefix, unless a previous page ended on it or past
 	 * it: a page that ends on a prefix continues after it, and every key
 	 * below it rolls up into that same prefix. A start-after or marker the
@@ -575,7 +707,7 @@ class S3ResponseBuilder {
 	 *         truncated
 	 */
 	private function rollUp(string $cp, string $after, int $maxKeys, array $objects, array &$commonPrefixes): bool {
-		if ($after === '' || strcmp($cp, $after) > 0 || ($after !== $cp && str_starts_with($after, $cp))) {
+		if ($this->wouldRollUp($cp, $after)) {
 			$commonPrefixes[$cp] = true;
 		}
 		return count($objects) + count($commonPrefixes) > $maxKeys;
@@ -607,18 +739,40 @@ class S3ResponseBuilder {
 	private function withEtags(array $objects): array {
 		$cached = $this->etagService->cachedMany(array_column($objects, 'file'));
 		$budget = self::LISTING_HASH_BUDGET_BYTES;
+		// Separate from the budget: a budget of 0 would still let a file of
+		// unknown size (-1) through.
+		$stop = false;
 
 		$out = [];
 		foreach ($objects as $obj) {
 			$file = $obj['file'];
-			$etag = $cached[$file->getId()] ?? null;
-			if ($etag === null) {
-				if ($obj['size'] <= $budget) {
-					$budget -= $obj['size'];
-					$etag = $this->etagService->refresh($file);
-				} else {
-					$etag = trim($file->getEtag(), '"') . '-0';
+			$canDownload = ContentAccess::canDownload($file);
+			$etag = $canDownload ? ($cached[$file->getId()] ?? null) : self::VIEW_ONLY_ETAG;
+			// View-only shares get no content hash, not even from the cache,
+			// and not Nextcloud's etag, which external S3 storage takes from
+			// upstream -- the content MD5 for a single-part object: a known
+			// MD5 would confirm a guess about the forbidden bytes.
+			// Unknown size is not hashed at all: it cannot be budgeted.
+			if ($canDownload && !$stop && $etag === null && $obj['size'] >= 0 && $obj['size'] <= $budget) {
+				$budget -= $obj['size'];
+				try {
+					$etag = $this->etagService->get($file, null, false);
+				} catch (S3AuthException $e) {
+					// Locked by a writer, unreadable: one object's ETag is
+					// not worth the whole page, it is listed like one past
+					// the budget. Hashed by another request: so is the rest,
+					// each such wait costs seconds.
+					$etag = null;
+					if ($e->getS3Code() === 'SlowDown') {
+						$stop = true;
+					}
+				} catch (\Throwable) {
+					$etag = null;
 				}
+			}
+			if ($etag === null) {
+				$ncEtag = trim((string)$file->getEtag(), '"');
+				$etag = ($ncEtag !== '' ? $ncEtag : (string)$file->getId()) . '-0';
 			}
 
 			$out[] = [
@@ -654,9 +808,11 @@ class S3ResponseBuilder {
 		// A name Nextcloud will not look up -- forbidden by the admin, reserved
 		// like `.htaccess`, a character the storage cannot hold -- holds no
 		// keys either. For a prefix that is an empty listing, not a failure.
+		// A folder this user may not read is something else: that fails the
+		// request (403), as an empty listing would claim it holds nothing.
 		try {
 			$node = $bucketFolder->get($relativePath);
-		} catch (NotFoundException | InvalidPathException | NotPermittedException | ForbiddenException) {
+		} catch (NotFoundException | InvalidPathException) {
 			return null;
 		}
 
@@ -692,7 +848,7 @@ class S3ResponseBuilder {
 	}
 
 	private function clampMaxKeys(int $maxKeys): int {
-		if ($maxKeys < 1) {
+		if ($maxKeys < 0) {
 			return self::MAX_KEYS_LIMIT;
 		}
 		return min($maxKeys, self::MAX_KEYS_LIMIT);

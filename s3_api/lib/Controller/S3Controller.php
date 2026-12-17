@@ -10,9 +10,12 @@ use OCA\S3Api\Http\S3ObjectResponse;
 use OCA\S3Api\Service\BodyHash;
 use OCA\S3Api\Service\BucketService;
 use OCA\S3Api\Service\ChunkSignatureVerifier;
+use OCA\S3Api\Service\ContentAccess;
 use OCA\S3Api\Service\CorsConfigException;
 use OCA\S3Api\Service\CorsService;
 use OCA\S3Api\Service\EtagService;
+use OCA\S3Api\Service\HashFilter;
+use OCA\S3Api\Service\ReadDigest;
 use OCA\S3Api\Service\KeyRules;
 use OCA\S3Api\Service\MultipartService;
 use OCA\S3Api\Service\ObjectLockService;
@@ -22,6 +25,7 @@ use OCA\S3Api\Service\S3AuthService;
 use OCA\S3Api\Service\S3RequestBody;
 use OCA\S3Api\Service\S3ResponseBuilder;
 use OCA\S3Api\Service\TempFiles;
+use OCP\App\IAppManager;
 use OCP\AppFramework\Controller;
 use OCP\AppFramework\Http;
 use OCP\AppFramework\Http\Attribute\BruteForceProtection;
@@ -40,6 +44,8 @@ use OCP\Files\NotFoundException;
 use OCP\Files\NotPermittedException;
 use OCP\IConfig;
 use OCP\IRequest;
+use OCP\IUserManager;
+use OCP\IUserSession;
 use OCP\Log\Audit\CriticalActionPerformedEvent;
 use OCP\Lock\LockedException;
 use OCP\Security\Bruteforce\IThrottler;
@@ -148,6 +154,9 @@ class S3Controller extends Controller {
 		private IFilenameValidator $filenameValidator,
 		private IConfig $config,
 		private IThrottler $throttler,
+		private IUserManager $userManager,
+		private IUserSession $userSession,
+		private IAppManager $appManager,
 		private LoggerInterface $logger,
 	) {
 		parent::__construct($appName, $request);
@@ -459,6 +468,22 @@ class S3Controller extends Controller {
 			return $this->errorResponse($e->getS3Code(), $e->getMessage(), '/' . ($path ?? ''), $e->getHttpStatus());
 		}
 
+		// The key's owner as the user of this request, for this request
+		// only: without one, every check that asks who is acting -- a
+		// workflow rule on group membership (files_accesscontrol), the
+		// author of a file version, activity, the audit log -- saw nobody.
+		$owner = $this->userManager->get($auth['userId']);
+		if ($owner === null) {
+			return $this->errorResponse('InvalidAccessKeyId', 'The access key ID you provided does not exist in our records', '/' . ($path ?? ''), Http::STATUS_FORBIDDEN);
+		}
+		// An app restricted to groups is still routed for a request without
+		// a session, as every S3 request is: the restriction has to be
+		// checked here, or it did not apply to S3 at all.
+		if (!$this->appManager->isEnabledForUser('s3_api', $owner)) {
+			return $this->errorResponse('AccessDenied', 'The S3 API is not enabled for this account', '/' . ($path ?? ''), Http::STATUS_FORBIDDEN);
+		}
+		$this->userSession->setVolatileActiveUser($owner);
+
 		// Set for this request only; the controller is instantiated per request.
 		$this->authenticated = true;
 		$this->chunkVerifier = $auth['chunkVerifier'];
@@ -595,6 +620,19 @@ class S3Controller extends Controller {
 	): Response {
 		$resource = '/' . $bucketName . '/' . $objectKey;
 
+		// There are no versions, so the only version an object has is the
+		// `null` one, as on an unversioned S3 bucket. Any other id used to be
+		// ignored: a DELETE meant for one old version took the object.
+		$versionId = $query['versionId'] ?? null;
+		if ($versionId !== null && $versionId !== 'null') {
+			return $this->errorResponse('InvalidArgument', 'Invalid version id specified', $resource, Http::STATUS_BAD_REQUEST);
+		}
+
+		$guarantee = $this->unsupportedGuarantee();
+		if ($guarantee !== null) {
+			return $this->errorResponse('NotImplemented', 'The ' . $guarantee . ' header is not supported', $resource, Http::STATUS_NOT_IMPLEMENTED);
+		}
+
 		// Everything that can write to the key: PutObject, CopyObject, and
 		// the multipart calls, which store under it in the end. Reads and
 		// deletes still reach a name stored some other way.
@@ -653,6 +691,44 @@ class S3Controller extends Controller {
 			$method === 'DELETE' => $this->deleteObject($bucketFolder, $objectKey, $bucketName, $permission),
 			default => $this->errorResponse('MethodNotAllowed', 'Method not allowed', $resource, Http::STATUS_METHOD_NOT_ALLOWED),
 		};
+	}
+
+	/**
+	 * The first header that asks for a guarantee this store cannot give, or
+	 * null. Ignoring them answered 200, and the client believed the object
+	 * encrypted with its own or a KMS key, under retention or hold, or a
+	 * delete bound to a condition it then ran without.
+	 *
+	 * By prefix, so variants AWS adds later are refused too. Not refused:
+	 * `x-amz-server-side-encryption: AES256`, encryption with keys the
+	 * server manages -- the Terraform/OpenTofu S3 backend sends it with
+	 * `encrypt = true`; at rest, that is Nextcloud's server-side encryption
+	 * or the disk's, the admin's choice.
+	 */
+	private function unsupportedGuarantee(): ?string {
+		$prefixes = [
+			'x-amz-server-side-encryption-',
+			'x-amz-copy-source-server-side-encryption-',
+			'x-amz-object-lock-',
+			'x-amz-if-match-',
+		];
+		foreach (array_keys($_SERVER) as $name) {
+			if (!is_string($name) || !str_starts_with($name, 'HTTP_X_AMZ_')) {
+				continue;
+			}
+			$header = strtolower(str_replace('_', '-', substr($name, 5)));
+			foreach ($prefixes as $prefix) {
+				if (str_starts_with($header, $prefix)) {
+					return $header;
+				}
+			}
+		}
+
+		$sse = strtolower(trim((string)$this->request->getHeader('x-amz-server-side-encryption')));
+		if ($sse !== '' && $sse !== 'aes256') {
+			return 'x-amz-server-side-encryption';
+		}
+		return null;
 	}
 
 	/**
@@ -852,9 +928,23 @@ class S3Controller extends Controller {
 	}
 
 	/**
-	 * Serve an object for GET or HEAD, honouring conditional and range headers.
+	 * Serve an object while holding its key through ETag evaluation and open.
+	 * A writer therefore cannot commit new bytes between those two steps.
 	 */
 	private function serveObject(Folder $bucketFolder, string $objectKey, string $bucketName, bool $includeBody): Response {
+		// Before the lock and the hash: an empty condition is a 400 whatever
+		// the object, not worth waiting for a lock or reading the file.
+		$ifMatch = $this->conditionHeader('If-Match');
+		$ifNoneMatch = $this->conditionHeader('If-None-Match');
+
+		return $this->objectLock->withLock(
+			$bucketFolder,
+			$objectKey,
+			fn(): Response => $this->serveObjectLocked($bucketFolder, $objectKey, $bucketName, $includeBody, $ifMatch, $ifNoneMatch),
+		);
+	}
+
+	private function serveObjectLocked(Folder $bucketFolder, string $objectKey, string $bucketName, bool $includeBody, string $ifMatch, string $ifNoneMatch): Response {
 		$resource = '/' . $bucketName . '/' . $objectKey;
 
 		try {
@@ -867,19 +957,39 @@ class S3Controller extends Controller {
 			return $this->errorResponse('NoSuchKey', 'The specified key is not a file', $resource, Http::STATUS_NOT_FOUND, $includeBody);
 		}
 
-		$etag = $this->etagService->get($node);
+		// HEAD shows metadata, but a view-only share must not become a content
+		// oracle either: without download permission, use the listing placeholder
+		// instead of hashing (or revealing a previously cached) content MD5.
+		$canDownload = ContentAccess::canDownload($node);
+		if ($includeBody && !$canDownload) {
+			return $this->viewOnlyResponse($resource, $includeBody);
+		}
 
-		// RFC 9110: If-Match is evaluated before If-None-Match.
-		$ifMatch = trim((string)$this->request->getHeader('If-Match'));
-		if ($ifMatch !== '' && !$this->etagMatches($ifMatch, $etag)) {
+		// Not Nextcloud's etag either: on external S3 storage it is the
+		// upstream ETag, for a single-part object the content MD5.
+		$etag = $canDownload ? $this->etagService->get($node) : S3ResponseBuilder::VIEW_ONLY_ETAG;
+
+		// An ETag condition would otherwise distinguish a matching content MD5
+		// (passes here, fails on download later) from a wrong guess (412).
+		if (!$canDownload && ($ifMatch !== '' || $ifNoneMatch !== '')) {
+			return $this->viewOnlyResponse($resource, $includeBody);
+		}
+
+		// RFC 9110 order: If-Match, else If-Unmodified-Since; then
+		// If-None-Match, else If-Modified-Since. A date only counts without
+		// the ETag condition of its pair, as on S3.
+		$ifUnmodifiedSince = $this->httpDate((string)$this->request->getHeader('If-Unmodified-Since'));
+		if (($ifMatch !== '' && !$this->etagMatches($ifMatch, $etag))
+			|| ($ifMatch === '' && $ifUnmodifiedSince !== null && $node->getMTime() > $ifUnmodifiedSince)) {
 			return $this->errorResponse('PreconditionFailed', 'At least one of the pre-conditions you specified did not hold', $resource, Http::STATUS_PRECONDITION_FAILED, $includeBody);
 		}
 
 		// A matching If-None-Match means the caller's copy is current. This is
 		// the cheap freshness check clients poll with, so it must not send a
 		// body.
-		$ifNoneMatch = trim((string)$this->request->getHeader('If-None-Match'));
-		if ($ifNoneMatch !== '' && $this->etagMatches($ifNoneMatch, $etag)) {
+		$ifModifiedSince = $this->httpDate((string)$this->request->getHeader('If-Modified-Since'));
+		if (($ifNoneMatch !== '' && $this->etagMatches($ifNoneMatch, $etag))
+			|| ($ifNoneMatch === '' && $ifModifiedSince !== null && $node->getMTime() <= $ifModifiedSince)) {
 			$response = new DataDisplayResponse('', Http::STATUS_NOT_MODIFIED);
 			$response->addHeader('ETag', '"' . $etag . '"');
 			return $response;
@@ -894,11 +1004,53 @@ class S3Controller extends Controller {
 			return $response;
 		}
 
-		if ($range === null) {
-			return new S3ObjectResponse($node, $etag, $includeBody);
+		$handle = null;
+		if ($includeBody) {
+			// Here, while an error can still have its own status: a file
+			// that a writer holds locked throws LockedException, which
+			// becomes 503 SlowDown. See S3ObjectResponse.
+			$handle = $node->fopen('rb');
+			if ($handle === false) {
+				return $this->errorResponse('InternalError', 'The object could not be read', $resource, Http::STATUS_INTERNAL_SERVER_ERROR);
+			}
+
+			// The ETag and the size above were read before the file was
+			// opened, with possibly a hash of the whole file in between. A
+			// write that landed meanwhile would go out under the old ETag,
+			// cut to the old length. Looked up again now that the file is
+			// open. With file locking on, the shared lock keeps it as it is
+			// from here on. With `filelocking.enabled` false nothing does:
+			// this narrows the window, it does not close it, and a write
+			// while the body goes out still sends a mix -- never more than
+			// the Content-Length, see S3ObjectResponse.
+			if ($this->changedSince($bucketFolder, $objectKey, $node)) {
+				fclose($handle);
+				return $this->errorResponse('SlowDown', 'The object changed while it was being read, please retry', $resource, Http::STATUS_SERVICE_UNAVAILABLE);
+			}
 		}
 
-		return new S3ObjectResponse($node, $etag, $includeBody, $range[0], $range[1]);
+		if ($range === null) {
+			return new S3ObjectResponse($node, $handle, $etag, $includeBody);
+		}
+
+		return new S3ObjectResponse($node, $handle, $etag, $includeBody, $range[0], $range[1]);
+	}
+
+	/**
+	 * Whether the file a key names is no longer what `$seen` was: another
+	 * file, size, mtime or Nextcloud etag.
+	 */
+	private function changedSince(Folder $bucketFolder, string $objectKey, File $seen): bool {
+		try {
+			$now = $bucketFolder->get($objectKey);
+		} catch (NotFoundException) {
+			return true;
+		}
+		return !($now instanceof File)
+			|| $now->getId() !== $seen->getId()
+			|| $now->getSize() !== $seen->getSize()
+			|| $now->getMTime() !== $seen->getMTime()
+			|| $now->getEtag() !== $seen->getEtag();
 	}
 
 	/**
@@ -979,14 +1131,13 @@ class S3Controller extends Controller {
 
 		$resource = '/' . $bucketName . '/' . $objectKey;
 
-		$ifMatch = trim((string)$this->request->getHeader('If-Match'));
-		$ifNoneMatch = trim((string)$this->request->getHeader('If-None-Match'));
-		$conditional = $ifMatch !== '' || $ifNoneMatch !== '';
+		$ifMatch = $this->conditionHeader('If-Match');
+		$ifNoneMatch = $this->conditionHeader('If-None-Match');
 
 		// Read the body before taking the lock: the upload can take a while and
 		// nothing about it depends on the object's current state.
 		try {
-			$stream = $this->readUploadBody($bucketFolder);
+			[$stream, $md5] = $this->readUploadBody($bucketFolder);
 		} catch (S3AuthException $e) {
 			return $this->errorResponse($e->getS3Code(), $e->getMessage(), $resource, $e->getHttpStatus());
 		}
@@ -999,19 +1150,16 @@ class S3Controller extends Controller {
 				$objectKey,
 				$resource,
 				$stream,
+				$md5,
 				$ifMatch,
 				$ifNoneMatch,
 			);
 
-			if (!$conditional) {
-				return $write();
-			}
-
-			// A conditional write must evaluate the precondition and store the
-			// body without anything else touching the key in between, or two
-			// concurrent `If-None-Match: *` requests both see "absent" and both
-			// succeed -- a silently lost update for a client using this for
-			// compare-and-swap.
+			// Every writer holds the key through storage, read-back and the ETag
+			// record. Otherwise a late writer can record the ETag of bytes that
+			// are no longer current, and a reader can open new bytes under the
+			// old record. Conditional writes additionally evaluate their
+			// precondition in this same critical section.
 			return $this->objectLock->withLock($bucketFolder, $objectKey, $write, fstat($stream)['size'] ?? 0);
 		} catch (S3AuthException $e) {
 			return $this->errorResponse($e->getS3Code(), $e->getMessage(), $resource, $e->getHttpStatus());
@@ -1041,6 +1189,9 @@ class S3Controller extends Controller {
 		try {
 			$current = $bucketFolder->get($objectKey);
 			if ($current instanceof File) {
+				if (!ContentAccess::canDownload($current)) {
+					throw new S3AuthException('AccessDenied', 'The owner of this file does not allow evaluating a content ETag', Http::STATUS_FORBIDDEN);
+				}
 				$this->etagService->get($current, $tick);
 			}
 		} catch (NotFoundException) {
@@ -1068,8 +1219,8 @@ class S3Controller extends Controller {
 	}
 
 	/**
-	 * Run a write under the object's lock when it carries a precondition,
-	 * after evaluating that against the target as it is under the lock.
+	 * Run every write under the object's lock through its ETag commit, and
+	 * evaluate any precondition against the target in that same section.
 	 *
 	 * @template T
 	 * @param \Closure(?File): T $write gets the current target
@@ -1081,10 +1232,6 @@ class S3Controller extends Controller {
 	 * @throws S3AuthException PreconditionFailed
 	 */
 	private function writeIfPreconditionsHold(Folder $bucketFolder, string $objectKey, string $ifMatch, string $ifNoneMatch, int|float $writeBytes, \Closure $write, ?\Closure $tick = null) {
-		if ($ifMatch === '' && $ifNoneMatch === '') {
-			return $write($this->targetFile($bucketFolder, $objectKey));
-		}
-
 		return $this->objectLock->withLock($bucketFolder, $objectKey, function () use ($bucketFolder, $objectKey, $ifMatch, $ifNoneMatch, $write, $tick) {
 			$existing = $this->targetFile($bucketFolder, $objectKey);
 			if ($this->writePreconditionFails($existing, $ifMatch, $ifNoneMatch, $tick)) {
@@ -1112,10 +1259,15 @@ class S3Controller extends Controller {
 	 * after they have all been written to the temp directory -- shared by
 	 * every user of the instance.
 	 *
-	 * @return resource rewound, owned by the caller
+	 * The MD5 is always computed on the way in, whatever the request
+	 * claims: what is stored is read back anyway, for the ETag, and
+	 * compared against it (verifyStored()).
+	 *
+	 * @return array{0: resource, 1: string} the body, rewound and owned by
+	 *         the caller, and its MD5 in hex
 	 * @throws S3AuthException
 	 */
-	private function readUploadBody(Folder $target) {
+	private function readUploadBody(Folder $target): array {
 		$limit = self::MAX_OBJECT_BYTES;
 		$boundBy = 'request';
 		try {
@@ -1134,7 +1286,7 @@ class S3Controller extends Controller {
 			$boundBy = 'temp';
 		}
 
-		$hash = new BodyHash(PayloadIntegrity::algorithms($this->request, true));
+		$hash = new BodyHash([...PayloadIntegrity::algorithms($this->request, true), 'md5']);
 		$trailers = [];
 		try {
 			$stream = $this->requestBody->toStream($this->request, $hash, $this->chunkVerifier, $limit, $trailers);
@@ -1153,12 +1305,13 @@ class S3Controller extends Controller {
 			throw $e;
 		}
 
+		$digests = $hash->digests();
 		try {
 			// Unlike DeleteObjects, S3 does not require any of these on an
 			// upload, so whether one binds the body does not matter here.
 			PayloadIntegrity::verify(
 				$this->request,
-				$hash->digests(),
+				$digests,
 				$trailers,
 				$this->signedHeaders,
 				$this->chunkVerifier !== null,
@@ -1169,7 +1322,7 @@ class S3Controller extends Controller {
 			throw $e;
 		}
 
-		return $stream;
+		return [$stream, bin2hex($digests['md5'])];
 	}
 
 	/**
@@ -1223,63 +1376,49 @@ class S3Controller extends Controller {
 	/**
 	 * Evaluate the preconditions and store the body.
 	 *
-	 * Called with the object lock held for conditional writes, so the lookup and
-	 * the write are one step.
+	 * Called with the object lock held for every write, so lookup, storage,
+	 * read-back and the ETag commit are one critical section.
 	 *
 	 * @param resource $stream
+	 * @param string $md5 of `$stream`, hex
 	 */
 	private function writeObject(
 		Folder $bucketFolder,
 		string $objectKey,
 		string $resource,
 		$stream,
+		string $md5,
 		string $ifMatch,
 		string $ifNoneMatch,
 	): Response {
-		$targetFolder = $this->ensureParentFolder($bucketFolder, $objectKey);
-		$fileName = basename($objectKey);
-
-		$existing = null;
-		try {
-			$existing = $targetFolder->get($fileName);
-		} catch (NotFoundException) {
-			// New object.
-		}
-
-		if ($existing !== null && !($existing instanceof File)) {
-			return $this->errorResponse('InvalidArgument', 'Target exists and is not a file', $resource, Http::STATUS_CONFLICT);
-		}
-
+		// Evaluate the condition before creating parent folders: a refused
+		// create must leave no directories behind either.
+		$existing = $this->targetFile($bucketFolder, $objectKey);
 		$precondition = $this->checkWritePreconditions($existing, $resource, $ifMatch, $ifNoneMatch);
 		if ($precondition !== null) {
 			return $precondition;
 		}
 
+		$targetFolder = $this->ensureParentFolder($bucketFolder, $objectKey);
+		$fileName = basename($objectKey);
 		$size = fstat($stream)['size'] ?? null;
+
+		// Again under the lock, now that the body is in: the space may have
+		// gone meanwhile.
+		$this->assertFits($targetFolder, (int)$size);
+
+		$this->fence();
 
 		// Hand the stream to Nextcloud rather than writing through fopen():
 		// putContent() copies it under an exclusive lock and updates the file
 		// cache, so size and ETag reflect the new content. Writing to the raw
 		// handle leaves stale metadata behind, which breaks ETag-based
 		// conditional requests.
-		if ($existing instanceof File) {
-			$existing->putContent($stream);
-		} else {
-			$targetFolder->newFile($fileName, $stream);
-		}
-
-		// Re-read the node so the ETag is derived from what is now stored.
-		$file = $targetFolder->get($fileName);
-		if (!($file instanceof File)) {
-			return $this->errorResponse('InternalError', 'Object vanished after write', $resource, Http::STATUS_INTERNAL_SERVER_ERROR);
-		}
-		if ($size !== null) {
-			$this->assertStoredSize($file, $size);
-		}
+		$file = $this->storeAndReread($targetFolder, $fileName, $existing, $stream, $guard);
 
 		$response = new DataDisplayResponse('');
 		$response->setStatus(Http::STATUS_OK);
-		$response->addHeader('ETag', '"' . $this->etagService->refresh($file) . '"');
+		$response->addHeader('ETag', '"' . $this->verifyStored($file, $size, $md5, null, null, $guard) . '"');
 		return $response;
 	}
 
@@ -1306,6 +1445,11 @@ class S3Controller extends Controller {
 	 *        recorded ETag is hashed, see S3HeartbeatResponse
 	 */
 	private function writePreconditionFails(?File $existing, string $ifMatch, string $ifNoneMatch, ?\Closure $tick = null): bool {
+		$needsContentEtag = $ifMatch !== '' || ($ifNoneMatch !== '' && $ifNoneMatch !== '*');
+		if ($existing !== null && $needsContentEtag && !ContentAccess::canDownload($existing)) {
+			throw new S3AuthException('AccessDenied', 'The owner of this file does not allow evaluating a content ETag', Http::STATUS_FORBIDDEN);
+		}
+
 		if ($ifMatch !== '') {
 			if ($existing === null || !$this->etagMatches($ifMatch, $this->etagService->get($existing, $tick))) {
 				return true;
@@ -1329,8 +1473,8 @@ class S3Controller extends Controller {
 	 * If-Modified-Since. A date that does not parse is ignored.
 	 */
 	private function copySourcePreconditionsHold(File $source): bool {
-		$ifMatch = trim((string)$this->request->getHeader('x-amz-copy-source-if-match'));
-		$ifNoneMatch = trim((string)$this->request->getHeader('x-amz-copy-source-if-none-match'));
+		$ifMatch = $this->conditionHeader('x-amz-copy-source-if-match');
+		$ifNoneMatch = $this->conditionHeader('x-amz-copy-source-if-none-match');
 		$ifUnmodifiedSince = $this->httpDate((string)$this->request->getHeader('x-amz-copy-source-if-unmodified-since'));
 		$ifModifiedSince = $this->httpDate((string)$this->request->getHeader('x-amz-copy-source-if-modified-since'));
 
@@ -1353,28 +1497,228 @@ class S3Controller extends Controller {
 		return true;
 	}
 
-	private function httpDate(string $value): ?int {
-		$value = trim($value);
-		if ($value === '') {
-			return null;
+	/**
+	 * A conditional header, or 400 when it is present but has no value.
+	 * getHeader() alone cannot distinguish an empty header from an absent one.
+	 */
+	private function conditionHeader(string $name): string {
+		$value = trim((string)$this->request->getHeader($name));
+		$serverName = 'HTTP_' . strtoupper(str_replace('-', '_', $name));
+		if ($value === '' && array_key_exists($serverName, $_SERVER)) {
+			throw new S3AuthException('InvalidArgument', $name . ' must not be empty', Http::STATUS_BAD_REQUEST);
 		}
-		$time = strtotime($value);
-		return $time === false ? null : $time;
+		return $value;
+	}
+
+	private function httpDate(string $value): ?int {
+		// Only the three date formats of RFC 9110, not whatever strtotime()
+		// makes of `now` or `tomorrow`. An invalid date is ignored, as the
+		// RFC has it.
+		$value = trim($value);
+		foreach (['D, d M Y H:i:s \G\M\T', 'l, d-M-y H:i:s \G\M\T', 'D M j H:i:s Y'] as $format) {
+			$date = \DateTimeImmutable::createFromFormat('!' . $format, $value, new \DateTimeZone('UTC'));
+			if ($date !== false && \DateTimeImmutable::getLastErrors() === false) {
+				return $date->getTimestamp();
+			}
+		}
+		return null;
+	}
+
+	/**
+	 * Check what a write stored against what it was given, and record the
+	 * ETag; returns it.
+	 *
+	 * The size first, then -- with `$md5` -- the bytes: they are read back
+	 * for the ETag anyway, so comparing the two costs nothing more. A write
+	 * that did not store what it was given fails with 500, so the client
+	 * retries instead of taking a torso for its object.
+	 *
+	 * What a failed check leaves behind: see afterFailedWrite() -- as a
+	 * rule the file as it is, with an honest ETag.
+	 *
+	 * @param string|null $record the ETag to record once the check passed,
+	 *        when it is not the content MD5 (a multipart object's)
+	 * @param string|null $guard the ETag record as it was before this write
+	 *        touched the file, see afterFailedWrite()
+	 * @throws S3AuthException
+	 */
+	private function verifyStored(File $file, int|float|null $expectedSize, ?string $md5, ?\Closure $tick = null, ?string $record = null, ?string $guard = null): string {
+		try {
+			if ($expectedSize !== null) {
+				$this->assertStoredSize($file, $expectedSize);
+			}
+
+			// A file that cannot be read back completely gets no ETag; the
+			// next read hashes it again. Hashing fails on a short read and
+			// logs it.
+			$etag = $this->etagService->md5Of($file, $tick);
+
+			if ($md5 !== null && !hash_equals($md5, $etag)) {
+				$this->logger->error('S3 write: the stored bytes differ from the bytes received', [
+					'app' => 's3_api',
+					'path' => $file->getPath(),
+				]);
+				throw new S3AuthException('InternalError', 'The object was not stored intact, please retry', Http::STATUS_INTERNAL_SERVER_ERROR);
+			}
+
+			// Recorded only now, and once: a GET in between would otherwise
+			// see the content MD5 of a multipart object before its compound
+			// ETag replaced it. Fenced: a write that lost its lock records
+			// nothing over a successor's ETag.
+			$this->fence();
+			$etag = $record ?? $etag;
+			$this->etagService->set($file, $etag);
+			return $etag;
+		} catch (\Throwable $e) {
+			// Whatever failed -- a check, the read-back (a file lock, the
+			// storage), the fence, recording the ETag: the old record must
+			// not stay on possibly new bytes. The original error is what the
+			// client gets; the file itself is never removed automatically.
+			try {
+				$this->afterFailedWrite($file, $guard);
+			} catch (\Throwable $cleanup) {
+				$this->logger->error('S3 write: cleaning up after a failed write failed too', [
+					'app' => 's3_api',
+					'exception' => $cleanup,
+				]);
+			}
+			throw $e;
+		}
+	}
+
+	/**
+	 * Invalidate the ETag after a failed write, never delete the file.
+	 *
+	 * Nextcloud writes in place, so the current bytes may be a torso of this
+	 * write -- or a complete, already confirmed write by someone else. Neither
+	 * a file id nor a held key lock proves which one it is. Only the ETag is
+	 * safe to touch; the next read hashes what is actually there.
+	 *
+	 * @param string|null $guard the ETag generation as the caller saw it before
+	 *        its write, used to persist an invalidation. A fresh compound ETag
+	 *        recorded by a successful successor keeps its generation; plain
+	 *        hashes can be computed again. Null for no previous record.
+	 */
+	private function afterFailedWrite(File $file, ?string $guard = null): void {
+		// Persist an invalidation: what was read may be outdated already --
+		// another writer may have stored and recorded its own since. The
+		// tombstone also covers a reader that installed a plain hash after
+		// this write's guard snapshot; the next read hashes what is there then.
+		// A fresh compound record from a successful successor stays.
+		try {
+			$this->etagService->forgetIf($file->getId(), $guard);
+		} catch (\Throwable) {
+			// Hashed again on the next read, as far as the record allows.
+		}
+	}
+
+	/**
+	 * Write `$stream` over `$existing`, or as a new file, and return the
+	 * file as it is now.
+	 *
+	 * Should Nextcloud fail half-way: the old file's recorded ETag goes, as
+	 * a torso of the old size written in the same second would otherwise
+	 * keep it -- dropped only then, not up front, since other requests
+	 * compare against it until this one has written. The file is never removed
+	 * on failure; only its ETag is invalidated (afterFailedWrite()).
+	 *
+	 * @param resource $stream
+	 * @param string|null $guard set to the ETag record as it is before the
+	 *        write, for afterFailedWrite()
+	 * @throws S3AuthException
+	 */
+	private function storeAndReread(Folder $targetFolder, string $fileName, ?File $existing, $stream, ?string &$guard = null): File {
+		if ($existing instanceof File && ($existing->getPermissions() & \OCP\Constants::PERMISSION_UPDATE) === 0) {
+			// Nextcloud rejects this before file_put_contents() starts. Do not
+			// invalidate an unchanged object's ETag for that pre-write 403.
+			throw new NotPermittedException('The object cannot be updated');
+		}
+
+		$guard = $existing instanceof File ? $this->etagService->guard($existing->getId()) : null;
+		try {
+			if ($existing instanceof File) {
+				$existing->putContent($stream);
+			} else {
+				$targetFolder->newFile($fileName, $stream);
+			}
+			$file = $targetFolder->get($fileName);
+			if (!($file instanceof File)) {
+				throw new S3AuthException('InternalError', 'Object vanished after write', Http::STATUS_INTERNAL_SERVER_ERROR);
+			}
+			return $file;
+		} catch (\Throwable $e) {
+			if ($existing instanceof File) {
+				// Once putContent() has been called, the exception type cannot
+				// distinguish a pre-write refusal from a post-write hook. Storage
+				// may already hold new bytes even for LockedException, so every
+				// exception invalidates the record conservatively.
+				try {
+					$this->etagService->forgetIf($existing->getId(), $guard);
+				} catch (\Throwable) {
+					// The original error matters more.
+				}
+				throw $e;
+			}
+
+			try {
+				$left = $targetFolder->get($fileName);
+				if ($left instanceof File) {
+					$this->afterFailedWrite($left);
+				}
+			} catch (\Throwable) {
+				// Nothing was left, or nothing can be done about it.
+			}
+			throw $e;
+		}
+	}
+
+	/**
+	 * Refuse a write that would not fit the quota: Nextcloud's quota stream
+	 * would cut it short without a word, or fail it half-way.
+	 *
+	 * Against its whole size, also for an overwrite: Nextcloud opens the
+	 * target for writing with the free space as it is, without counting
+	 * the old content it is about to replace (which the versions app keeps
+	 * anyway) -- through WebDAV just the same.
+	 *
+	 * @throws S3AuthException AccessDenied
+	 */
+	private function assertFits(Folder $folder, int|float $bytes): void {
+		try {
+			$free = $folder->getFreeSpace();
+		} catch (\Throwable) {
+			return;
+		}
+		if (!is_int($free) && !is_float($free) || $free < 0) {
+			return;
+		}
+		if ($bytes > $free) {
+			throw new S3AuthException('AccessDenied', 'Not enough free space for this upload', Http::STATUS_FORBIDDEN);
+		}
+	}
+
+	/**
+	 * The fence before a change or record a key lock protects: SlowDown if
+	 * the lock was broken as stale meanwhile, see ObjectLockService::renew().
+	 *
+	 * @throws S3AuthException
+	 */
+	private function fence(): void {
+		if (!$this->objectLock->renew()) {
+			$this->logger->warning('S3: the key lock was broken as stale while this request held it; it changes nothing more', [
+				'app' => 's3_api',
+			]);
+			throw new S3AuthException('SlowDown', 'The request took too long and lost its lock, please retry', Http::STATUS_SERVICE_UNAVAILABLE);
+		}
 	}
 
 	/**
 	 * Fail a write that did not store what it was given.
 	 *
 	 * Every step on the way can lose bytes without saying so -- a short read
-	 * from a storage, a short write to a full disk -- and the client would
-	 * get 200 for a truncated object. The bytes are gone by now, but the
-	 * client learns it and can try again.
-	 *
-	 * The size is read back from the file, and an unconditional write holds
-	 * no lock: another request that writes the same key in between makes
-	 * the sizes differ just the same, though nothing went missing. The
-	 * client retries either way, so that one costs a retry and no data; the
-	 * log says it can be either, at warning level.
+	 * from a storage, a short write to a full disk or quota -- and the client
+	 * would get 200 for a truncated object. As in verifyStored(), the file
+	 * is left as it is.
 	 *
 	 * @throws S3AuthException
 	 */
@@ -1384,7 +1728,7 @@ class S3Controller extends Controller {
 			return;
 		}
 
-		$this->logger->warning('S3 write: the stored file has a different size than this request wrote -- a short read or write, or another request wrote the same key meanwhile', [
+		$this->logger->warning('S3 write: the stored file has a different size than this request wrote -- a short read or write, or a client outside S3 wrote the same key meanwhile; the object is left as it is', [
 			'app' => 's3_api',
 			'path' => $file->getPath(),
 			'expected' => $expected,
@@ -1420,8 +1764,39 @@ class S3Controller extends Controller {
 	}
 
 	private function deleteObject(Folder $bucketFolder, string $objectKey, string $bucketName, string $permission): Response {
+		$resource = '/' . $bucketName . '/' . $objectKey;
 		if ($permission !== 'readwrite') {
-			return $this->errorResponse('AccessDenied', 'Write access denied', '/' . $bucketName . '/' . $objectKey, Http::STATUS_FORBIDDEN);
+			return $this->errorResponse('AccessDenied', 'Write access denied', $resource, Http::STATUS_FORBIDDEN);
+		}
+
+		// Conditional delete, as S3 has it: only the version the client
+		// has seen. Used to be ignored, and the object deleted regardless.
+		$ifMatch = $this->conditionHeader('If-Match');
+		if ($ifMatch !== '') {
+			try {
+				$this->prehashTarget($bucketFolder, $objectKey, $ifMatch, '');
+				$this->objectLock->withLock($bucketFolder, $objectKey, function () use ($bucketFolder, $objectKey, $ifMatch): void {
+					$existing = $this->targetFile($bucketFolder, $objectKey);
+					if ($existing === null) {
+						throw new S3AuthException('NoSuchKey', 'The specified key does not exist', Http::STATUS_NOT_FOUND);
+					}
+					if (!ContentAccess::canDownload($existing)) {
+						throw new S3AuthException('AccessDenied', 'The owner of this file does not allow evaluating a content ETag', Http::STATUS_FORBIDDEN);
+					}
+					if (!$this->etagMatches($ifMatch, $this->etagService->get($existing))) {
+						throw $this->preconditionFailed();
+					}
+					$this->fence();
+					$fileId = $existing->getId();
+					$existing->delete();
+					$this->etagService->forget($fileId);
+				});
+			} catch (S3AuthException $e) {
+				return $this->errorResponse($e->getS3Code(), $e->getMessage(), $resource, $e->getHttpStatus());
+			} catch (LockedException) {
+				return $this->errorResponse('SlowDown', 'The object is locked by another operation, please retry', $resource, Http::STATUS_SERVICE_UNAVAILABLE);
+			}
+			return new DataDisplayResponse('', Http::STATUS_NO_CONTENT);
 		}
 
 		try {
@@ -1438,6 +1813,8 @@ class S3Controller extends Controller {
 			}
 		} catch (NotFoundException) {
 			// S3 returns 204 even if object doesn't exist
+		} catch (LockedException) {
+			return $this->errorResponse('SlowDown', 'The object is locked by another operation, please retry', $resource, Http::STATUS_SERVICE_UNAVAILABLE);
 		}
 
 		$response = new DataDisplayResponse('');
@@ -1498,10 +1875,10 @@ class S3Controller extends Controller {
 
 			// Parts are stored in the bucket's scratch area, so the bucket's
 			// free space is what bounds them.
-			$stream = $this->readUploadBody($bucketFolder);
+			[$stream, $md5] = $this->readUploadBody($bucketFolder);
 
 			try {
-				$etag = $this->multipartService->putPart($bucketFolder, $upload, (int)$partNumber, $stream, (int)fstat($stream)['size']);
+				$etag = $this->multipartService->putPart($bucketFolder, $upload, (int)$partNumber, $stream, (int)fstat($stream)['size'], $md5);
 			} finally {
 				if (is_resource($stream)) {
 					fclose($stream);
@@ -1534,8 +1911,8 @@ class S3Controller extends Controller {
 
 		// Conditional writes as on PutObject: S3 takes them here too, and a
 		// client that relies on them must not get 200 for an update it lost.
-		$ifMatch = trim((string)$this->request->getHeader('If-Match'));
-		$ifNoneMatch = trim((string)$this->request->getHeader('If-None-Match'));
+		$ifMatch = $this->conditionHeader('If-Match');
+		$ifNoneMatch = $this->conditionHeader('If-None-Match');
 
 		// What is quick, and what may fail on the client's credentials --
 		// the body's chunk signatures --, is done here, where an error still
@@ -1582,20 +1959,27 @@ class S3Controller extends Controller {
 				$bucketFolder,
 				$upload,
 				$requested,
-				fn($assembled, int|float $size, string $etag): File => $this->writeIfPreconditionsHold(
+				fn($assembled, int|float $size, string $etag, string $md5): File => $this->writeIfPreconditionsHold(
 					$bucketFolder,
 					$objectKey,
 					$ifMatch,
 					$ifNoneMatch,
 					$size,
-					function () use ($bucketFolder, $objectKey, $assembled, $size, $etag): File {
-						$file = $this->writeAssembledObject($bucketFolder, $objectKey, $assembled, $size);
-						// Record the compound ETag, otherwise the next read
-						// would replace it with a plain content hash and the
-						// value would change without the object changing.
-						// Under the lock, so a conditional writer never
-						// compares against the content hash in between.
-						$this->etagService->set($file, $etag);
+					function () use ($bucketFolder, $objectKey, $assembled, $size, $etag, $md5, $tick): File {
+						$guard = null;
+						// The quota last, right before the write, against the
+						// target's own folder: assembling filled the temp
+						// space meanwhile, and a mount inside the bucket has
+						// a quota of its own.
+						$file = $this->writeAssembledObject($bucketFolder, $objectKey, $assembled, $size, $guard);
+						// The stored bytes against the assembled ones, as for
+						// PutObject; the read-back costs what hashing a
+						// plain object does, once. Then the compound ETag is
+						// recorded, never the content MD5: otherwise the next
+						// read would serve that and the value would change
+						// without the object changing. A failure invalidates the
+						// record but never removes the current file.
+						$this->verifyStored($file, $size, $md5, $tick, $etag, $guard);
 						return $file;
 					},
 					$tick,
@@ -1705,17 +2089,23 @@ class S3Controller extends Controller {
 
 		try {
 			$this->multipartService->get($uploadId, $bucket->getId(), $objectKey);
-			$parts = $this->multipartService->listParts($bucketFolder, $uploadId);
+			// The page first, from the names alone; ETags then only for it.
+			$numbers = array_values(array_filter(
+				$this->multipartService->partNumbers($bucketFolder, $uploadId),
+				static fn(int $n): bool => $n > $marker,
+			));
+			$truncated = count($numbers) > $maxParts;
+			$numbers = array_slice($numbers, 0, $maxParts);
+			$parts = array_values($this->multipartService->listParts($bucketFolder, $uploadId, $numbers));
+			// The next page starts after the last number this one selected,
+			// also if that part vanished between the two listings.
+			$nextMarker = $numbers === [] ? null : $numbers[count($numbers) - 1];
 		} catch (S3AuthException $e) {
 			return $this->errorResponse($e->getS3Code(), $e->getMessage(), $resource, $e->getHttpStatus());
 		}
 
-		$parts = array_values(array_filter($parts, static fn(array $part): bool => $part['number'] > $marker));
-		$truncated = count($parts) > $maxParts;
-		$parts = array_slice($parts, 0, $maxParts);
-
 		return $this->xmlResponse(
-			$this->responseBuilder->listPartsXml($bucketName, $objectKey, $uploadId, $parts, $marker, $maxParts, $truncated),
+			$this->responseBuilder->listPartsXml($bucketName, $objectKey, $uploadId, $parts, $marker, $maxParts, $truncated, $nextMarker),
 		);
 	}
 
@@ -1766,15 +2156,21 @@ class S3Controller extends Controller {
 	}
 
 	/**
-	 * Write the assembled multipart object, creating parent folders.
+	 * Store `$assembled` under the key; the caller checks it (verifyStored()).
 	 *
 	 * @param resource $assembled
-	 * @param int|float $size what `$assembled` holds, checked against what
-	 *        is stored
+	 * @param int|float|null $mustFit bytes to check against the target
+	 *        folder's free space first -- its own, which a mount inside the
+	 *        bucket may have apart from the bucket's
+	 * @param string|null $guard set to the ETag record as it is before the
+	 *        write, for verifyStored()
 	 */
-	private function writeAssembledObject(Folder $bucketFolder, string $objectKey, $assembled, int|float $size): File {
+	private function writeAssembledObject(Folder $bucketFolder, string $objectKey, $assembled, int|float|null $mustFit = null, ?string &$guard = null): File {
 		$targetFolder = $this->ensureParentFolder($bucketFolder, $objectKey);
 		$fileName = basename($objectKey);
+		if ($mustFit !== null) {
+			$this->assertFits($targetFolder, $mustFit);
+		}
 
 		// Resolve first, write second: wrapping the write in the same try as the
 		// lookup would catch a NotFoundException raised by putContent() and
@@ -1790,19 +2186,8 @@ class S3Controller extends Controller {
 			throw new S3AuthException('InvalidArgument', 'Target exists and is not a file', Http::STATUS_CONFLICT);
 		}
 
-		if ($existing instanceof File) {
-			$existing->putContent($assembled);
-		} else {
-			$targetFolder->newFile($fileName, $assembled);
-		}
-
-		$reread = $targetFolder->get($fileName);
-		if (!($reread instanceof File)) {
-			throw new S3AuthException('InternalError', 'Object vanished after write', Http::STATUS_INTERNAL_SERVER_ERROR);
-		}
-		$this->assertStoredSize($reread, $size);
-
-		return $reread;
+		$this->fence();
+		return $this->storeAndReread($targetFolder, $fileName, $existing, $assembled, $guard);
 	}
 
 	/**
@@ -1830,9 +2215,15 @@ class S3Controller extends Controller {
 			if ($number < 1) {
 				return null;
 			}
+			// Required, as on S3: a part is bound to the ETag its upload
+			// returned. `""` is as empty as nothing.
+			$etag = trim((string)$part->ETag);
+			if (trim($etag, '"') === '') {
+				return null;
+			}
 			$parts[] = [
 				'number' => $number,
-				'etag' => trim((string)$part->ETag),
+				'etag' => $etag,
 			];
 		}
 
@@ -1907,54 +2298,56 @@ class S3Controller extends Controller {
 			return $this->errorResponse('InvalidArgument', 'Malformed or cross-bucket x-amz-copy-source', $resource, Http::STATUS_BAD_REQUEST);
 		}
 
-		try {
-			$source = $bucketFolder->get($sourceKey);
-		} catch (NotFoundException) {
-			return $this->errorResponse('NoSuchKey', 'The specified copy source does not exist', $resource, Http::STATUS_NOT_FOUND);
-		}
-
-		if (!($source instanceof File)) {
-			return $this->errorResponse('NoSuchKey', 'The copy source is not a file', $resource, Http::STATUS_NOT_FOUND);
-		}
-
 		// Conditions on the target, as on PutObject.
-		$ifMatch = trim((string)$this->request->getHeader('If-Match'));
-		$ifNoneMatch = trim((string)$this->request->getHeader('If-None-Match'));
+		$ifMatch = $this->conditionHeader('If-Match');
+		$ifNoneMatch = $this->conditionHeader('If-None-Match');
+		$handle = null;
 
 		try {
-			if (!$this->copySourcePreconditionsHold($source)) {
-				throw $this->preconditionFailed();
-			}
-
+			// Source conditions and open are one critical section. Its key lock
+			// is released before the target lock is taken, so opposing copies do
+			// not nest key locks and a self-copy cannot deadlock on its own row.
+			[$source, $handle, $read] = $this->openConditionedCopySource($bucketFolder, $sourceKey, true);
+			assert($read !== null);
 			$this->prehashTarget($bucketFolder, $objectKey, $ifMatch, $ifNoneMatch);
 
-			$result = $this->writeIfPreconditionsHold($bucketFolder, $objectKey, $ifMatch, $ifNoneMatch, $source->getSize(), function (?File $existing) use ($bucketFolder, $objectKey, $source): array {
+			$result = $this->writeIfPreconditionsHold($bucketFolder, $objectKey, $ifMatch, $ifNoneMatch, $source->getSize(), function (?File $existing) use ($bucketFolder, $objectKey, $source, $handle, $read): array {
 				// Same file by id, not by comparing the keys: two spellings
 				// can reach one file -- on a case-insensitive storage such
-				// as an SMB mount, `A` and `a` do. A self-copy would truncate
-				// the source before reading it.
+				// as an SMB mount, `A` and `a` do. A self-copy writes nothing.
 				if ($existing !== null && $existing->getId() === $source->getId()) {
-					return [$this->etagService->get($source), $source->getMTime()];
+					// The source lock was released before this target lock; the
+					// same file id may already hold newer bytes. Use the fresh node.
+					return [$this->etagService->get($existing), $existing->getMTime()];
 				}
 
-				$handle = $source->fopen('rb');
-				if ($handle === false) {
-					throw new S3AuthException('InternalError', 'Cannot read copy source', Http::STATUS_INTERNAL_SERVER_ERROR);
-				}
-				try {
-					$file = $this->writeAssembledObject($bucketFolder, $objectKey, $handle, $source->getSize());
-				} finally {
-					if (is_resource($handle)) {
-						fclose($handle);
-					}
+				// The quota is checked against the target's own folder. The copy
+				// is held to the bytes actually read from the opened source, not
+				// merely to its recorded ETag.
+				$guard = null;
+				$file = $this->writeAssembledObject($bucketFolder, $objectKey, $handle, $source->getSize(), $guard);
+
+				if ($read->bytes() !== (int)$source->getSize()) {
+					$this->logger->warning('S3 copy: the source could not be read completely', [
+						'app' => 's3_api',
+						'path' => $source->getPath(),
+						'size' => $source->getSize(),
+						'read' => $read->bytes(),
+					]);
+					$this->afterFailedWrite($file, $guard);
+					throw new S3AuthException('InternalError', 'The copy source could not be read completely, please retry', Http::STATUS_INTERNAL_SERVER_ERROR);
 				}
 
-				return [$this->etagService->refresh($file), $file->getMTime()];
+				return [$this->verifyStored($file, $read->bytes(), $read->md5(), null, null, $guard), $file->getMTime()];
 			});
 		} catch (S3AuthException $e) {
 			return $this->errorResponse($e->getS3Code(), $e->getMessage(), $resource, $e->getHttpStatus());
 		} catch (LockedException) {
 			return $this->errorResponse('SlowDown', 'The object is locked by another operation, please retry', $resource, Http::STATUS_SERVICE_UNAVAILABLE);
+		} finally {
+			if (is_resource($handle)) {
+				fclose($handle);
+			}
 		}
 
 		return $this->xmlResponse($this->responseBuilder->copyObjectResultXml($result[0], $result[1]));
@@ -1989,25 +2382,17 @@ class S3Controller extends Controller {
 			return $this->errorResponse('InvalidArgument', 'Malformed or cross-bucket x-amz-copy-source', $resource, Http::STATUS_BAD_REQUEST);
 		}
 
+		$handle = null;
+		$slice = null;
 		try {
 			$upload = $this->multipartService->get($uploadId, $bucket->getId(), $objectKey);
-
-			$source = $bucketFolder->get($sourceKey);
-			if (!($source instanceof File)) {
-				return $this->errorResponse('NoSuchKey', 'The copy source is not a file', $resource, Http::STATUS_NOT_FOUND);
-			}
+			$rangeHeader = trim((string)$this->request->getHeader('x-amz-copy-source-range'));
+			[$source, $handle, $read] = $this->openConditionedCopySource($bucketFolder, $sourceKey, $rangeHeader === '');
 
 			$size = $source->getSize();
-			$range = $this->parseCopySourceRange(
-				trim((string)$this->request->getHeader('x-amz-copy-source-range')),
-				$size,
-			);
+			$range = $this->parseCopySourceRange($rangeHeader, $size);
 			if ($range === false) {
 				return $this->errorResponse('InvalidArgument', 'The x-amz-copy-source-range is not satisfiable', $resource, Http::STATUS_BAD_REQUEST);
-			}
-
-			if (!$this->copySourcePreconditionsHold($source)) {
-				throw $this->preconditionFailed();
 			}
 
 			// The same bounds as a part sent in the body: 5 GiB, as on S3,
@@ -2026,20 +2411,23 @@ class S3Controller extends Controller {
 				$this->tempFiles->assertRoomFor($length);
 			}
 
-			$slice = $this->sliceOf($source, $range);
-			try {
-				$etag = $this->multipartService->putPart($bucketFolder, $upload, (int)$partNumber, $slice, (int)$length);
-			} finally {
-				if (is_resource($slice)) {
-					fclose($slice);
-				}
-			}
+			// The source key lock is already released; its open handle holds the
+			// bytes while the range or the whole part is copied.
+			[$slice, $md5, $length] = $this->sliceOf($source, $range, $handle, $read);
+			$etag = $this->multipartService->putPart($bucketFolder, $upload, (int)$partNumber, $slice, $length, $md5);
 		} catch (NotFoundException) {
 			return $this->errorResponse('NoSuchKey', 'The specified copy source does not exist', $resource, Http::STATUS_NOT_FOUND);
 		} catch (S3AuthException $e) {
 			return $this->errorResponse($e->getS3Code(), $e->getMessage(), $resource, $e->getHttpStatus());
 		} catch (LockedException) {
 			return $this->errorResponse('SlowDown', 'The upload is locked by another operation, please retry', $resource, Http::STATUS_SERVICE_UNAVAILABLE);
+		} finally {
+			if (is_resource($slice)) {
+				fclose($slice);
+			}
+			if (is_resource($handle)) {
+				fclose($handle);
+			}
 		}
 
 		return $this->xmlResponse($this->responseBuilder->copyPartResultXml($etag, time()));
@@ -2049,8 +2437,11 @@ class S3Controller extends Controller {
 	 * Extract the key from `x-amz-copy-source`.
 	 *
 	 * The value is `/bucket/key` or `bucket/key`, percent-encoded, and may
-	 * carry a `?versionId=` suffix. Only copies inside the authorised bucket
-	 * are allowed, since credentials are scoped to one bucket.
+	 * carry a `?versionId=` suffix -- only `null`, as there are no other
+	 * versions; anything else makes the source invalid rather than be
+	 * ignored, which copied the current content in place of the version
+	 * asked for. Only copies inside the authorised bucket are allowed,
+	 * since credentials are scoped to one bucket.
 	 *
 	 * The source key gets the same validation as a key in the request line:
 	 * it is resolved to a path just the same, where `a//b` and `a/./b` would
@@ -2061,6 +2452,13 @@ class S3Controller extends Controller {
 
 		$question = strpos($value, '?');
 		if ($question !== false) {
+			// Every pair, not parse_str(): it keeps only the last of
+			// repeated names, so `versionId=alt&versionId=null` would pass.
+			foreach (explode('&', substr($value, $question + 1)) as $pair) {
+				if ($pair !== 'versionId=null') {
+					return null;
+				}
+			}
 			$value = substr($value, 0, $question);
 		}
 
@@ -2117,6 +2515,71 @@ class S3Controller extends Controller {
 	}
 
 	/**
+	 * Resolve a copy source, evaluate its conditions and open it under the
+	 * source key's lock. The caller releases that lock before taking another
+	 * key's lock, but keeps the returned handle open until the copy is done.
+	 *
+	 * @return array{0: File, 1: resource, 2: ?ReadDigest}
+	 */
+	private function openConditionedCopySource(Folder $bucketFolder, string $sourceKey, bool $hash): array {
+		return $this->objectLock->withLock($bucketFolder, $sourceKey, function () use ($bucketFolder, $sourceKey, $hash): array {
+			try {
+				$source = $bucketFolder->get($sourceKey);
+			} catch (NotFoundException) {
+				throw new S3AuthException('NoSuchKey', 'The specified copy source does not exist', Http::STATUS_NOT_FOUND);
+			}
+			if (!($source instanceof File)) {
+				throw new S3AuthException('NoSuchKey', 'The copy source is not a file', Http::STATUS_NOT_FOUND);
+			}
+			if (!ContentAccess::canDownload($source)) {
+				throw new S3AuthException('AccessDenied', 'The owner of this file does not allow downloading it', Http::STATUS_FORBIDDEN);
+			}
+			if (!$this->copySourcePreconditionsHold($source)) {
+				throw $this->preconditionFailed();
+			}
+
+			[$handle, $read] = $this->openCopySource($bucketFolder, $sourceKey, $source, $hash);
+			return [$source, $handle, $read];
+		});
+	}
+
+	/**
+	 * Open a copy source for reading, as it was when its conditions were
+	 * checked.
+	 *
+	 * Once open, with Nextcloud's file locking on, the shared lock of the
+	 * handle keeps writers out until it is closed. Between the check of
+	 * `x-amz-copy-source-if-*` and the open, the source may have changed:
+	 * then it would copy a version the client did not ask for. Looked up
+	 * again after the open, like a GET (changedSince()); if it changed,
+	 * 503 and the retry checks the conditions anew. Without file locking
+	 * it can still change while it is read; the copy then holds the bytes
+	 * read, checked as such.
+	 *
+	 * @param bool $hash whether to hash what is read; not for a range,
+	 *        which hashes its slice itself and seeks, which a filtered
+	 *        stream does not do reliably
+	 * @return array{0: resource, 1: ?ReadDigest}
+	 * @throws S3AuthException
+	 */
+	private function openCopySource(Folder $bucketFolder, string $sourceKey, File $source, bool $hash = true): array {
+		$handle = $source->fopen('rb');
+		if ($handle === false) {
+			throw new S3AuthException('InternalError', 'Cannot read copy source', Http::STATUS_INTERNAL_SERVER_ERROR);
+		}
+		try {
+			if ($this->changedSince($bucketFolder, $sourceKey, $source)) {
+				throw new S3AuthException('SlowDown', 'The copy source changed while it was being read, please retry', Http::STATUS_SERVICE_UNAVAILABLE);
+			}
+			$read = $hash ? HashFilter::append($handle) : null;
+		} catch (\Throwable $e) {
+			fclose($handle);
+			throw $e;
+		}
+		return [$handle, $read];
+	}
+
+	/**
 	 * A stream over `$range` of `$file`, or the whole file when null.
 	 *
 	 * A range is copied out into a temp file, and every byte of it has to
@@ -2124,18 +2587,20 @@ class S3Controller extends Controller {
 	 * fails the request instead of storing a shorter part.
 	 *
 	 * @param array{0: int, 1: int}|null $range
-	 * @return resource
+	 * @param resource $handle source opened by openConditionedCopySource()
+	 * @return array{0: resource, 1: string|\Closure(): string, 2: int} the
+	 *         stream; the MD5 of the bytes read from it, hex: for a range at
+	 *         once, for the whole file once the stream has been read; and
+	 *         how many bytes the stream holds -- for the whole file what it
+	 *         measured once open, see openCopySource()
 	 * @throws S3AuthException
 	 */
-	private function sliceOf(File $file, ?array $range) {
-		$handle = $file->fopen('rb');
-		if ($handle === false) {
-			throw new S3AuthException('InternalError', 'Cannot read copy source', Http::STATUS_INTERNAL_SERVER_ERROR);
+	private function sliceOf(File $file, ?array $range, $handle, ?ReadDigest $read): array {
+		if ($read !== null) {
+			return [$handle, static fn(): string => $read->md5(), (int)$file->getSize()];
 		}
 
-		if ($range === null) {
-			return $handle;
-		}
+		$md5 = hash_init('md5');
 
 		try {
 			$out = $this->tempFiles->open();
@@ -2166,6 +2631,7 @@ class S3Controller extends Controller {
 				if ($buf === false || $buf === '') {
 					throw $short;
 				}
+				hash_update($md5, $buf);
 				TempFiles::writeAll($out, $buf);
 				$remaining -= strlen($buf);
 			}
@@ -2177,7 +2643,7 @@ class S3Controller extends Controller {
 		}
 
 		rewind($out);
-		return $out;
+		return [$out, hash_final($md5), $range[1] - $range[0] + 1];
 	}
 
 	// ---- bulk delete ------------------------------------------------------
@@ -2220,6 +2686,59 @@ class S3Controller extends Controller {
 			// rather than as a caught exception.
 			if (!$this->isUsableKey($key)) {
 				$errors[] = ['key' => $key, 'code' => 'InvalidArgument', 'message' => 'The specified key is not valid'];
+				continue;
+			}
+
+			$versionId = isset($object->VersionId) ? trim((string)$object->VersionId) : null;
+			if ($versionId !== null && $versionId !== 'null') {
+				$errors[] = ['key' => $key, 'code' => 'NoSuchVersion', 'message' => 'The specified version does not exist'];
+				continue;
+			}
+
+			// Conditions S3 has and this store does not evaluate: refused
+			// rather than ignored, which deleted regardless.
+			if (isset($object->Size) || isset($object->LastModifiedTime)) {
+				$errors[] = ['key' => $key, 'code' => 'NotImplemented', 'message' => 'Size and LastModifiedTime conditions are not supported'];
+				continue;
+			}
+
+			// `<ETag>`: delete only that version, as If-Match on DeleteObject.
+			// Presence and value are separate: an empty condition is malformed,
+			// not an absent condition that would make the delete unconditional.
+			$expectEtag = isset($object->ETag) ? trim((string)$object->ETag) : null;
+			if ($expectEtag !== null && trim($expectEtag, '"') === '') {
+				$errors[] = ['key' => $key, 'code' => 'InvalidArgument', 'message' => 'The ETag condition must not be empty'];
+				continue;
+			}
+			if ($expectEtag !== null) {
+				try {
+					// Hash outside the key lock, as for DeleteObject; the locked
+					// check below normally finds the record already current.
+					$this->prehashTarget($bucketFolder, $key, $expectEtag, '');
+					$this->objectLock->withLock($bucketFolder, $key, function () use ($bucketFolder, $key, $expectEtag): void {
+						$existing = $this->targetFile($bucketFolder, $key);
+						if ($existing === null) {
+							throw new S3AuthException('NoSuchKey', 'The specified key does not exist', Http::STATUS_NOT_FOUND);
+						}
+						if (!ContentAccess::canDownload($existing)) {
+							throw new S3AuthException('AccessDenied', 'The owner of this file does not allow evaluating a content ETag', Http::STATUS_FORBIDDEN);
+						}
+						if (!$this->etagMatches($expectEtag, $this->etagService->get($existing))) {
+							throw $this->preconditionFailed();
+						}
+						$this->fence();
+						$fileId = $existing->getId();
+						$existing->delete();
+						$this->etagService->forget($fileId);
+					});
+					$deleted[] = $key;
+				} catch (S3AuthException $e) {
+					$errors[] = ['key' => $key, 'code' => $e->getS3Code(), 'message' => $e->getMessage()];
+				} catch (LockedException) {
+					$errors[] = ['key' => $key, 'code' => 'SlowDown', 'message' => 'The object is locked, please retry'];
+				} catch (\Throwable) {
+					$errors[] = ['key' => $key, 'code' => 'InternalError', 'message' => 'Could not delete the object'];
+				}
 				continue;
 			}
 
@@ -2386,6 +2905,10 @@ class S3Controller extends Controller {
 		}
 
 		return $folder;
+	}
+
+	private function viewOnlyResponse(string $resource, bool $withBody = true): Response {
+		return $this->errorResponse('AccessDenied', 'The owner of this file does not allow downloading it', $resource, Http::STATUS_FORBIDDEN, $withBody);
 	}
 
 	private function xmlResponse(string $xml, int $status = Http::STATUS_OK): Response {

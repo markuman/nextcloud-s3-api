@@ -28,7 +28,7 @@ jobs:
       matrix:
         php: ["8.2", "8.5"]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: lint
         run: find s3_api -name '*.php' -print0 | xargs -0 -n1 php -l
 
@@ -38,7 +38,7 @@ jobs:
     runs-on: ubuntu-24.04
     container: docker.io/library/php:8.4-cli
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # A fixed composer release, checked against its published sha256, and
       # the dependencies from composer.lock: nothing here changes unless the
       # repository does. `composer update` in tests/phpstan to move them.
@@ -74,10 +74,10 @@ jobs:
           - { nc: "35", db: "mariadb" }
           - { nc: "35", db: "postgres" }
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: checkout gits3srv
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: markuman/gits3srv
           path: gits3srv

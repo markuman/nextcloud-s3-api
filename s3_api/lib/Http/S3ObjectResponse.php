@@ -30,14 +30,24 @@ class S3ObjectResponse extends Response implements ICallbackResponse {
 	/** The Content-Length announced; never more is sent. */
 	private int|float $length;
 
+	/** For the log, taken while the file is known to exist. */
+	private string $path;
+
 	/**
 	 * @param File $file the object to serve
+	 * @param resource|null $handle the file, opened for reading by the
+	 *        caller; null for HEAD. Opened up front, not in callback(): by
+	 *        then the headers are out, and a file another request holds
+	 *        locked -- a PUT to the same key -- would fail with the status
+	 *        and the object's Content-Length and ETag already sent, and
+	 *        Nextcloud's HTML error page as the body.
 	 * @param bool $includeBody false for HEAD, where only headers are sent
 	 * @param int|null $rangeStart first byte to send, or null for the whole object
 	 * @param int|null $rangeEnd last byte to send (inclusive)
 	 */
 	public function __construct(
 		private File $file,
+		private $handle,
 		string $etag,
 		private bool $includeBody = true,
 		private ?int $rangeStart = null,
@@ -45,6 +55,7 @@ class S3ObjectResponse extends Response implements ICallbackResponse {
 	) {
 		parent::__construct();
 
+		$this->path = $file->getPath();
 		$size = $file->getSize();
 		$isRange = $rangeStart !== null && $rangeEnd !== null;
 
@@ -95,12 +106,12 @@ class S3ObjectResponse extends Response implements ICallbackResponse {
 	}
 
 	public function callback(IOutput $output): void {
-		if (!$this->includeBody) {
+		$handle = $this->handle;
+		if (!is_resource($handle)) {
 			return;
 		}
-
-		$handle = $this->file->fopen('rb');
-		if ($handle === false) {
+		if (!$this->includeBody) {
+			fclose($handle);
 			return;
 		}
 
@@ -120,7 +131,7 @@ class S3ObjectResponse extends Response implements ICallbackResponse {
 		if ($sent < $this->length) {
 			\OCP\Server::get(\Psr\Log\LoggerInterface::class)->warning('S3 object response ended short of its Content-Length', [
 				'app' => 's3_api',
-				'path' => $this->file->getPath(),
+				'path' => $this->path,
 				'announced' => $this->length,
 				'sent' => $sent,
 			]);

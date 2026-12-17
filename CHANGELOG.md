@@ -8,6 +8,67 @@ Format follows [Keep a Changelog](https://keepachangelog.com).
 **Bucket CORS**, so browser apps can talk SigV4 to a bucket directly. Adds a migration (two columns
 and an index on `bucket_name` on `s3api_buckets`). Off for every bucket until its owner switches it on.
 
+Also a round of security fixes from a review, below. Two change behaviour: creating a key from a
+browser session needs a confirmed password, and an app restricted to groups now restricts S3.
+
+### Fixed
+- **Part names** are read strictly: `00001 (2)`, a sync client's conflict copy, was taken for
+  part 1. ListParts and completion look up the part ETags in batches of 500 instead of one per part.
+- **One locked file made a whole listing `503`.** It is listed with the placeholder ETag instead,
+  and an unreadable one no longer logs on every listing (`GET`/`HEAD` of it still do).
+- **ListParts with an unreadable part** failed as a whole; the part is listed with the `-0`
+  placeholder, and completing names it. A part read short during completion is a retryable `500`
+  instead of `400 InvalidPart`.
+- `GET`/`HEAD` honour `If-Modified-Since` and `If-Unmodified-Since`.
+- `DeleteObjects` looks the bucket folder's location up once, not once per key.
+- **Empty folders** are no longer listed as common prefixes; S3 has no folders. A folder with a
+  size above 0 counts as holding objects without being looked into, and a page spends at most
+  1000 folder listings on the rest.
+- A folder a listing cannot look into because Nextcloud refuses it — permissions, a lookup error —
+  fails the listing (`403`) instead of being reported as an empty, complete one; a folder gone
+  since its parent was listed is skipped. Tested with `files_accesscontrol`: a folder its rules
+  deny is not refused but left out of the listing by Nextcloud itself, so a rule on one folder
+  does not break `rclone sync` of the bucket. The empty-folder check spends nothing on prefixes a
+  previous page already returned.
+- **`CompleteMultipartUpload` requires each part's ETag**; an empty one took whatever was stored
+  under the number. `DeleteObjects` refuses `<Size>` and `<LastModifiedTime>` per object with
+  `NotImplemented` instead of deleting regardless.
+- **`aws-chunked`:** a body ending right after a chunk's bytes, without the CRLF, is
+  `IncompleteBody`; trailer lines count against the limit, not names.
+- `If-Modified-Since` and friends take only RFC 9110 dates; `tomorrow` is ignored.
+- A `start-after`/`marker` inside a prefix no longer reports that prefix when no key after the
+  marker is in it; the search stays within the listing's budget for empty folders.
+- **A reader's hash could replace a write's ETag.** A `GET`, `HEAD` or listing that hashed a file
+  recorded the result unconditionally: after a completion's compound ETag, or over the MD5 a
+  conditional write had just recorded for new bytes of the same size in the same second. Now one
+  request per file hashes, and it records only over the very record it saw before hashing (`GET`
+  answers `503` if a write took the record meanwhile, and the client retries); a write's record
+  always stands. Each record carries a generation, new on every change, so a record that looks
+  the same again after two writes in one second is not mistaken for the one read before
+  (migration `Version1009000Date20261217000000`). Completing a pre-1.7.3 record adds only
+  Nextcloud's etag to that very record.
+- A failure after storing -- reading back, the lock fence, recording the ETag -- invalidates the
+  record and answers with the original error, but never deletes the current file: it could be a
+  later writer's complete, already confirmed object rather than this request's torso. The
+  tombstone also fences late reader hashes; transient deadlocks and lock-wait timeouts get bounded
+  retries before the documented best-effort fallback.
+- A part swap renews its lock before each move and gives up with `503` if it lost it, leaving a
+  part a successor swapped in untouched; a move that fails after the rename went through is
+  recovered by name. The ETag of a part already in place is recorded best-effort, a failure no
+  longer fails the upload. A staging file left by a failed write is removed, and a failing
+  cleanup no longer replaces the error the client gets.
+- `CompleteMultipartUpload` checks the target folder's free space right before the write, as
+  `CopyObject` does -- after assembling, and against a mount's own quota.
+- A listing hashes no object of unknown size, and one `503` from a busy hash stops it for the
+  rest of the page.
+- `CopyObject` checks the quota of the target's folder, which a mount may have apart from the
+  bucket's.
+- `aws-chunked`: a body ending before the blank line after its trailers, or with `\r\r` as a
+  chunk terminator, is refused. Tested with the AWS CLI and rclone 1.76 (plain, multipart,
+  trailer checksums).
+- ListParts hashes only the page it returns, completion only the parts it names.
+- CI: `actions/checkout` pinned to a commit, like the other actions.
+
 ### Added
 - **CORS per bucket**, switched on and given a list of allowed origins in the personal settings.
   The switch is the owner's alone: a key can change the rules within it, never turn it on.
@@ -22,6 +83,72 @@ and an index on `bucket_name` on `s3api_buckets`). Off for every bucket until it
   carry `cors` in every response.
 
 ### Security
+- **A `GET` while a writer held the file returned Nextcloud's HTML error page as the object.** The
+  file was opened after the status, `Content-Length` and `ETag` were sent; small objects — the refs
+  of a compare-and-swap client — could take the page for their content. It is `503 SlowDown` now.
+- **A write that stored something other than what it was sent left it there.** Nextcloud writes in
+  place; a short write was answered `500` but kept, and the next `GET` served it as a valid object.
+  Now the stored file is checked against the MD5 of the body (taken on the way in; the read-back
+  for the ETag happened anyway) — for `PutObject`, `UploadPart`, `CopyObject`, `UploadPartCopy` and
+  `CompleteMultipartUpload`, where each part is also checked against its ETag while it is
+  assembled — and a failed write answers `500`. As a rule nothing is deleted on a failed check:
+  under the key may be a concurrent writer's file, which cannot be told from a torso. Its recorded
+  ETag is invalidated, so the next read hashes what is there — never the old ETag on new bytes,
+  and never a hash read before a concurrent writer recorded its own. No file is removed
+  automatically, including one a conditional write created: a later confirmed write could be at
+  the same path. A failed create-only retry can therefore meet a torso and get `412`; use the
+  current object's fresh ETag. Copies are checked against the bytes actually read from the source,
+  their number and MD5. Writes that do not fit the quota are
+  refused up front (`403`) — copies too, after a self-copy, which writes nothing.
+- **Parts are staged.** A part is written under a temporary name, checked, and moved into place
+  only then, the earlier upload of the part moved aside and put back should the move fail: a
+  failed re-upload of a part no longer costs the earlier, valid one.
+- **Key locks are fenced and cover every S3 object write.** PUT, copy and completion hold the key
+  through storage, read-back and the ETag commit, conditional or not, so a late writer cannot put
+  an older ETag on newer bytes. `GET`/`HEAD` and copy sources hold it through evaluation and open.
+  A writer renews all locks before changing or recording anything and stops with `503` if one was
+  broken as stale; a completion does so before discarding parts too. The lock is released on a PHP
+  fatal, and its lease covers write, read-back and reading parts. Unconditional deletes take no key
+  lock; WebDAV and sync clients do not take this app lock either.
+- **An ETag could come from an incomplete read**, or be Nextcloud's etag for a file that could not
+  be opened, and was then recorded as the content ETag. Such a file now gets no ETag and the
+  request `500`, with a warning naming the file in the log; a listing shows it with the `-0`
+  placeholder. A completed multipart upload records its compound ETag in one step, never briefly
+  the content MD5.
+- **Requests had no user.** Workflow rules on group membership (`files_accesscontrol`) did not
+  apply to S3, versions had no author, activity and the audit log no actor. Requests now run as
+  the key's owner.
+- **Restricting the app to groups did not restrict S3.** Keys of users outside the groups kept
+  working. They get `403 AccessDenied` now.
+- **View-only shares could be downloaded.** A bucket on or above a share whose download was
+  switched off served its files through `GetObject` and the copy calls. Those answer `403` now
+  (also on 33.0.0, which lacks `IShare::canDownload()`). `HEAD`, listings and ListParts report the
+  fixed ETag `"0-0"` instead of a content MD5 -- not Nextcloud's etag either, which on external S3
+  storage is the upstream ETag, the content MD5 again -- and ETag-conditional operations answer
+  `403`, so these paths cannot be used as an oracle for the forbidden bytes either.
+- **Keys could be created without confirming the password.** A hijacked browser session could
+  issue itself credentials that outlive it. From a browser session, creating a key now needs the
+  password confirmed in the last 30 minutes — Nextcloud's ordinary confirmation, not the strict
+  one for app passwords, which asks on every call; the settings page asks. Clients authenticated
+  with an app password are not affected. Works on every supported Nextcloud; the exemption for
+  trusted addresses (`allowsBypassPasswordConfirmation`) only exists from 33.0.8 and 34.0.3 on.
+- **`If-Match` on `DeleteObject` and `<ETag>` in `DeleteObjects` were ignored**, and the object
+  deleted regardless. Both are conditions now (`412 PreconditionFailed`, per object in
+  `DeleteObjects`). A `versionId` other than `null` is refused instead of ignored, in
+  `x-amz-copy-source` as well.
+- **An unsigned `aws-chunked` body cut off at a chunk boundary** was stored as complete when it
+  carried no `x-amz-decoded-content-length`. It is `400 IncompleteBody` now; every SDK sends the
+  length.
+- **SSE-C, SSE-KMS, Object Lock and `x-amz-if-match-size`/`-last-modified-time` were ignored**,
+  and the client believed its object encrypted with its own key, under retention, or a delete
+  bound to a condition. They get `501 NotImplemented` now (by header prefix). `AES256` stays
+  accepted.
+- **A `GET` racing a write** could send the new content under the old ETag, cut to the old length.
+  The object is looked up again once it is open; if it changed, `503 SlowDown`. The same for a
+  copy source after its `x-amz-copy-source-if-*` conditions were checked. Without Nextcloud's
+  file locking this narrows the window, it does not close it.
+- **An `aws-chunked` body cut off inside a line** (`0` without its CRLF, half a trailer) passed
+  as complete. `400 IncompleteBody`.
 - **A preflight is answered from every bucket by that name**, across users: it names no user, and
   bucket names are unique per user only. It grants nothing — the request that follows still has to
   be signed, and its response gets CORS headers only from the rules of the bucket it authenticated
@@ -31,6 +158,23 @@ and an index on `bucket_name` on `s3api_buckets`). Off for every bucket until it
 - A key's `PutBucketCors`/`DeleteBucketCors` only writes the rules, in one statement that also
   checks the owner's switch: a key cannot turn CORS back on by racing the owner switching it off.
 - `Access-Control-Allow-Credentials` is never sent.
+- **One file could have two key locks.** The lock was named after the bucket folder's storage plus
+  the key as text: a mount below the bucket folder (a share, a group folder, external storage)
+  put the file on another storage than its name said, so Bob's `x` in his shared `Proj` and
+  Alice's `Proj/x` in a bucket on her home were locked separately. And on a case-insensitive
+  storage (SMB) `A` and `a` were one file under two locks. Either way two `If-Match` writes could
+  both succeed. The lock is now named after the deepest existing node on the key's path, by its
+  file cache row, NFC and case-folded. On case-sensitive storage `A` and `a` merely wait for each
+  other; other aliases such a storage may have (trailing dots or spaces) are not covered.
+- **A hash could be recorded for the wrong file.** A file renamed away with another of the same
+  size put in its place before the hash started was hashed through the old path, and its MD5
+  recorded for the renamed file for good. The path is now checked to still be that file, and the
+  file cache snapshot taken around the hash includes storage and path.
+- `x-amz-copy-source` with `versionId` twice took the last one: `?versionId=alt&versionId=null`
+  copied the current object. Every parameter but a single `versionId=null` is refused.
+- An empty `If-Match`/`If-None-Match` on `GET`/`HEAD` is refused before the object's lock and hash,
+  not after: a file locked by a writer answered `503` instead of `400`, and an unhashed one was
+  read in full first.
 
 ## 1.8.1 – 2026-12-04
 

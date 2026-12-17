@@ -57,6 +57,9 @@ class MultipartService {
 	 */
 	private const REAP_ON_CREATE = 50;
 
+	/** A part swap takes a moment; a lock left by a dead one goes soon. */
+	private const PART_SWAP_STALE_SECONDS = 60;
+
 	public function __construct(
 		private UploadMapper $uploadMapper,
 		private IEventDispatcher $eventDispatcher,
@@ -149,11 +152,23 @@ class MultipartService {
 	/**
 	 * Store one part, returning its ETag.
 	 *
+	 * Written under a staging name first (`.00001.<random>`, which no
+	 * listing takes for a part), checked, and only then moved to the part's
+	 * name, replacing an earlier upload of the same part. A part that fails
+	 * a check is removed -- it is this request's own staging file, nobody
+	 * else's -- and the earlier part, if any, stays usable, also when the
+	 * final move fails (swapInPart()). A part sent twice at once: the swaps
+	 * take turns, the last wins, both are complete parts, and the ETag each
+	 * request returns is checked again at completion.
+	 *
 	 * @param resource $stream decoded part content
 	 * @param int $size bytes in `$stream`; a part stored with any other size
-	 *        is removed again and the request fails
+	 *        is refused
+	 * @param string|\Closure(): string|null $md5 hex MD5 of `$stream`, or
+	 *        what gives it once the stream has been read: a part whose
+	 *        stored bytes hash to anything else is refused as well
 	 */
-	public function putPart(Folder $bucketFolder, Upload $upload, int $partNumber, $stream, int $size): string {
+	public function putPart(Folder $bucketFolder, Upload $upload, int $partNumber, $stream, int $size, string|\Closure|null $md5 = null): string {
 		$uploadId = $upload->getUploadId();
 		if ($partNumber < 1 || $partNumber > 10000) {
 			throw new S3AuthException(
@@ -165,47 +180,220 @@ class MultipartService {
 
 		$folder = $this->partFolder($bucketFolder, $uploadId, $upload);
 		$name = $this->partName($partNumber);
-
-		// A part uploaded again replaces the earlier one. Writing over it in
-		// place would make Nextcloud keep the old bytes as a file version,
-		// which nothing reads and which outlives the upload: deleting the
-		// scratch folder does not take the versions of its files along. So
-		// the old part goes first and the new one is a fresh file.
+		$stagingName = '.' . $name . '.' . bin2hex(random_bytes(6));
 		try {
-			$existing = $folder->get($name);
-			if (!($existing instanceof File)) {
+			$staging = $folder->newFile($stagingName, $stream);
+		} catch (\Throwable $e) {
+			// The storage may have left part of it behind; the name is this
+			// request's own.
+			try {
+				$this->deleteForGood($folder->get($stagingName));
+			} catch (\Throwable) {
+				// Nothing was left.
+			}
+			throw $e;
+		}
+
+		try {
+			if ($md5 instanceof \Closure) {
+				$md5 = $md5();
+			}
+
+			// A short read or write on the way would otherwise be stored as
+			// a part, and end up in the object, without anyone noticing.
+			if ((int)$staging->getSize() !== $size) {
+				$this->logger->warning('S3 part: the stored file has a different size than this request wrote', [
+					'app' => 's3_api',
+					'uploadId' => $uploadId,
+					'part' => $partNumber,
+					'expected' => $size,
+					'stored' => $staging->getSize(),
+				]);
+				throw new S3AuthException('InternalError', 'The part was not stored completely, please retry', Http::STATUS_INTERNAL_SERVER_ERROR);
+			}
+
+			// The part ETag is the MD5 of its bytes, because
+			// CompleteMultipartUpload derives the final ETag from the part
+			// ETags. Same size, other bytes: the storage changed them on the
+			// way; the read-back is done anyway, for the ETag.
+			$etag = $this->etagService->md5Of($staging);
+			if ($md5 !== null && !hash_equals($md5, $etag)) {
+				$this->logger->error('S3 part: the stored bytes differ from the bytes received', [
+					'app' => 's3_api',
+					'uploadId' => $uploadId,
+					'part' => $partNumber,
+				]);
+				throw new S3AuthException('InternalError', 'The part was not stored intact, please retry', Http::STATUS_INTERNAL_SERVER_ERROR);
+			}
+		} catch (\Throwable $e) {
+			try {
+				$this->deleteForGood($staging);
+			} catch (\Throwable $cleanup) {
+				// A staging leftover the upload's folder takes along; the
+				// error the client gets is the one that matters.
+				$this->logger->warning('S3 part: could not remove a staging file', ['app' => 's3_api', 'exception' => $cleanup]);
+			}
+			throw $e;
+		}
+
+		// The swap is short, and one per part number at a time: two at once
+		// would take each other's backup for the earlier part.
+		try {
+			$this->objectLock->withNamedLock(
+				'part:' . $uploadId . ':' . $partNumber,
+				fn() => $this->swapInPart($folder, $name, $staging, $etag),
+				self::PART_SWAP_STALE_SECONDS,
+			);
+		} catch (\Throwable $e) {
+			try {
+				// move() changes the node to its new path. Look up the original
+				// name instead: after a successful swap it is gone, and the
+				// canonical part must never be cleaned up through $staging.
+				$this->deleteForGood($folder->get($stagingName));
+			} catch (\Throwable) {
+				// Moved already, or gone: nothing left to tidy up.
+			}
+			throw $e;
+		}
+
+		return $etag;
+	}
+
+	/**
+	 * Move a checked staging file into a part's place and record its ETag.
+	 *
+	 * An earlier upload of the part is moved aside first, not deleted: if
+	 * the move of the new one fails (storage, file lock), it is moved back
+	 * and stays usable. Only once the new part is in place does it go, for
+	 * good -- overwriting it by the move would make Nextcloud keep its
+	 * bytes as a file version, which nothing reads and which outlives the
+	 * upload.
+	 *
+	 * Both moves are fenced and both are recovered: a lock taken over by
+	 * another request means this one stops with 503 and touches nothing --
+	 * not the part, and not a part swapped in by the request that took over
+	 * (a rename replaces a file that is there). A backup that cannot be put
+	 * back stays as a hidden leftover, `.00001.old.<random>`.
+	 */
+	private function swapInPart(Folder $folder, string $name, File $staging, string $etag): void {
+		$base = $folder->getPath() . '/';
+		// Named before the move: should that fail after the rename went
+		// through, the file is found by name again (move() runs hooks and
+		// cache updates after it).
+		$backupName = '.' . $name . '.old.' . bin2hex(random_bytes(6));
+
+		try {
+			$this->fencePart();
+			try {
+				$existing = $folder->get($name);
+			} catch (NotFoundException) {
+				$existing = null;
+			}
+			if ($existing instanceof File) {
+				$existing->move($base . $backupName);
+			}
+		} catch (\Throwable $e) {
+			$this->restoreBackup($folder, $name, $backupName);
+			throw $e;
+		}
+
+		$part = null;
+		try {
+			$this->fencePart();
+			$part = $staging->move($base . $name);
+			if (!($part instanceof File)) {
 				throw new S3AuthException('InternalError', 'Part path is not a file', Http::STATUS_INTERNAL_SERVER_ERROR);
 			}
-			$existingId = $existing->getId();
-			$this->deleteForGood($existing);
-			$this->etagService->forget($existingId);
+		} catch (\Throwable $e) {
+			$this->restoreBackup($folder, $name, $backupName);
+			throw $e;
+		}
+
+		// Recorded like an object's, so ListParts and Complete look it up
+		// instead of reading every part again. The part is in place and
+		// checked: a failed record does not fail the upload, it only costs
+		// a hash later -- as long as no wrong record is left.
+		try {
+			$this->etagService->set($part, $etag);
+		} catch (\Throwable $e) {
+			$this->logger->warning('S3 part: could not record the ETag of a stored part', ['app' => 's3_api', 'exception' => $e]);
+			try {
+				$this->etagService->forget($part->getId());
+			} catch (\Throwable) {
+				// A moved file keeps its id; the staging file had no record.
+			}
+		}
+
+		try {
+			$backup = $folder->get($backupName);
 		} catch (NotFoundException) {
-			// First upload of this part.
+			return;
+		} catch (\Throwable $e) {
+			// The new part is already committed. A storage or database error
+			// while looking up the old one is only a hidden leftover, not a
+			// failed upload; never send it through the outer staging cleanup.
+			$this->logger->warning('S3 part: could not look up the replaced part', ['app' => 's3_api', 'exception' => $e]);
+			return;
 		}
+		try {
+			$backupId = $backup->getId();
+			$this->deleteForGood($backup);
+			$this->etagService->forget($backupId);
+		} catch (\Throwable $e) {
+			// A hidden leftover the upload's folder takes along.
+			$this->logger->warning('S3 part: could not remove the replaced part', ['app' => 's3_api', 'exception' => $e]);
+		}
+	}
 
-		$file = $folder->newFile($name, $stream);
+	/**
+	 * Put an earlier part back, if the place is free and the lock is still
+	 * held. Best effort: the caller rethrows its own error.
+	 */
+	private function restoreBackup(Folder $folder, string $name, string $backupName): void {
+		try {
+			try {
+				$backup = $folder->get($backupName);
+			} catch (NotFoundException) {
+				// The move it belongs to did not happen.
+				return;
+			}
+			if (!$backup instanceof File) {
+				return;
+			}
 
-		// A short read or write on the way would otherwise be stored as a
-		// part, and end up in the object, without anyone noticing. The size
-		// is read back by path, so the same part number sent twice at once
-		// trips this as well; the client retries either way.
-		if ((int)$file->getSize() !== $size) {
-			$this->logger->warning('S3 part: the stored file has a different size than this request wrote -- a short read or write, or the same part sent again meanwhile', [
+			// Only under a lock this request still holds: a request that
+			// took the lock over may have swapped in its own part already,
+			// and the rename below would replace it. A lost lock is what
+			// this catches -- one that is still held cannot be broken
+			// before the move right after it.
+			if (!$this->objectLock->renew()) {
+				$this->logger->warning('S3 part: an earlier part stays aside, this request lost its lock', [
+					'app' => 's3_api',
+					'path' => $backup->getPath(),
+				]);
+				return;
+			}
+			if ($folder->nodeExists($name)) {
+				// Something newer is in place.
+				return;
+			}
+			$backup->move($folder->getPath() . '/' . $name);
+		} catch (\Throwable $e) {
+			$this->logger->error('S3 part: could not put an earlier part back after a failed replacement', [
 				'app' => 's3_api',
-				'uploadId' => $uploadId,
-				'part' => $partNumber,
-				'expected' => $size,
-				'stored' => $file->getSize(),
+				'path' => $backupName,
+				'exception' => $e,
 			]);
-			$this->deleteForGood($file);
-			throw new S3AuthException('InternalError', 'The part was not stored completely, please retry', Http::STATUS_INTERNAL_SERVER_ERROR);
 		}
+	}
 
-		// The part ETag is the MD5 of its bytes, because CompleteMultipartUpload
-		// derives the final ETag from the part ETags. Recorded like an
-		// object's, so ListParts and Complete look it up instead of reading
-		// every part again on each call.
-		return $this->etagService->refresh($file);
+	/**
+	 * @throws S3AuthException SlowDown when the part's lock was taken over
+	 */
+	private function fencePart(): void {
+		if (!$this->objectLock->renew()) {
+			throw new S3AuthException('SlowDown', 'The part upload took too long and lost its lock, please retry', Http::STATUS_SERVICE_UNAVAILABLE);
+		}
 	}
 
 	/**
@@ -236,32 +424,76 @@ class MultipartService {
 	}
 
 	/**
+	 * Numbers of the parts stored for an upload, ascending, without
+	 * looking at their content.
+	 *
+	 * @return list<int>
+	 */
+	public function partNumbers(Folder $bucketFolder, string $uploadId): array {
+		$folder = $this->partFolder($bucketFolder, $uploadId, null);
+		if ($folder === null) {
+			return [];
+		}
+		$numbers = [];
+		foreach ($folder->getDirectoryListing() as $node) {
+			if ($node instanceof File && preg_match('/^\d{5}$/D', $node->getName()) === 1 && (int)$node->getName() >= 1) {
+				$numbers[] = (int)$node->getName();
+			}
+		}
+		sort($numbers);
+		return $numbers;
+	}
+
+	/**
 	 * Parts currently stored for an upload, ordered by part number.
 	 *
+	 * @param list<int>|null $only part numbers to look at, or all; ETags are
+	 *        only hashed for those, so a page of ListParts or a completion
+	 *        naming three parts does not read every part there is
 	 * @return array<int, array{number: int, size: int, etag: string, mtime: int}>
 	 */
-	public function listParts(Folder $bucketFolder, string $uploadId): array {
+	public function listParts(Folder $bucketFolder, string $uploadId, ?array $only = null): array {
 		$folder = $this->partFolder($bucketFolder, $uploadId, null);
 		if ($folder === null) {
 			return [];
 		}
 
-		$parts = [];
+		$onlySet = $only === null ? null : array_fill_keys($only, true);
+		$files = [];
 		foreach ($folder->getDirectoryListing() as $node) {
-			if (!($node instanceof File)) {
+			// Exactly what partName() writes: `00001` and nothing else is
+			// part 1. A cast read `00001 (2)` -- a conflict copy, a sync
+			// client's doing -- as part 1 too.
+			if (!($node instanceof File) || preg_match('/^\d{5}$/D', $node->getName()) !== 1) {
 				continue;
 			}
-			$number = (int)ltrim($node->getName(), '0');
+			$number = (int)$node->getName();
 			if ($number < 1) {
 				continue;
 			}
+			if ($onlySet !== null && !isset($onlySet[$number])) {
+				continue;
+			}
+			$files[$number] = $node;
+		}
 
+		// Recorded by putPart(), so one query for all of them; only a part
+		// changed behind our back is hashed again.
+		$cached = $this->etagService->cachedMany(array_values($files));
+
+		$parts = [];
+		foreach ($files as $number => $node) {
+			if (!ContentAccess::canDownload($node)) {
+				// A view-only share must not expose even a cached part MD5,
+				// nor Nextcloud's etag, which can be the upstream MD5.
+				$etag = S3ResponseBuilder::VIEW_ONLY_ETAG;
+			} else {
+				$etag = $cached[$node->getId()] ?? $this->partEtag($node);
+			}
 			$parts[$number] = [
 				'number' => $number,
 				'size' => $node->getSize(),
-				// Recorded by putPart(); only a part changed behind our back
-				// is hashed again.
-				'etag' => $this->etagService->get($node),
+				'etag' => $etag,
 				'mtime' => $node->getMTime(),
 			];
 		}
@@ -271,12 +503,29 @@ class MultipartService {
 	}
 
 	/**
+	 * A part's ETag, hashed now. A part that cannot be read gets the `-0`
+	 * placeholder a listing gives such an object -- no MD5, so complete()
+	 * names it as unreadable instead of the whole ListParts failing.
+	 */
+	private function partEtag(File $node): string {
+		try {
+			return $this->etagService->get($node);
+		} catch (S3AuthException $e) {
+			if ($e->getS3Code() !== 'InternalError') {
+				throw $e;
+			}
+			return trim((string)$node->getEtag(), '"') . '-0';
+		}
+	}
+
+	/**
 	 * Concatenate the requested parts into the target object.
 	 *
 	 * @param array<int, array{number: int, etag: string}> $requested parts in
 	 *        the order the client specified
-	 * @param \Closure(resource, int|float, string): File $resolveTarget stores
-	 *        the assembled bytes, given their size and the object's ETag
+	 * @param \Closure(resource, int|float, string, string): File $resolveTarget
+	 *        stores the assembled bytes, given their size, the object's ETag
+	 *        and their MD5 (hex) to check what was stored against
 	 * @param \Closure(): void $tick called while the parts are copied and
 	 *        while the storage reads the assembled object, see
 	 *        S3HeartbeatResponse
@@ -298,7 +547,7 @@ class MultipartService {
 			);
 		}
 
-		$available = $this->listParts($bucketFolder, $upload->getUploadId());
+		$available = $this->listParts($bucketFolder, $upload->getUploadId(), array_column($requested, 'number'));
 
 		// Check the ordering over the whole list before looking at any single
 		// part: a misordered list would otherwise be reported as whatever
@@ -327,8 +576,11 @@ class MultipartService {
 				);
 			}
 
+			// Always bound to the ETag the client got for the part: an empty
+			// one would take whatever is stored under the number -- also a
+			// part that failed its check and answered 500.
 			$expectedEtag = trim($part['etag'], '"');
-			if ($expectedEtag !== '' && !hash_equals($available[$number]['etag'], $expectedEtag)) {
+			if ($expectedEtag === '' || !hash_equals($available[$number]['etag'], $expectedEtag)) {
 				throw new S3AuthException(
 					'InvalidPart',
 					'The ETag of part ' . $number . ' does not match',
@@ -394,6 +646,7 @@ class MultipartService {
 		// Assemble into a temp stream, then hand the finished bytes to the
 		// storage in one call so the object never exists half-written.
 		$assembled = $this->tempFiles->open();
+		$objectHash = hash_init('md5');
 
 		try {
 			foreach ($requested as $part) {
@@ -406,6 +659,12 @@ class MultipartService {
 				if ($handle === false) {
 					throw new S3AuthException('InternalError', 'Cannot read part', Http::STATUS_INTERNAL_SERVER_ERROR);
 				}
+				// Each part checked against its ETag, its MD5, on the way:
+				// the bytes are read anyway, and a part that changed on the
+				// disk since it was uploaded would otherwise go into the
+				// object under the compound ETag of the old bytes.
+				$partHash = hash_init('md5');
+				$partBytes = 0;
 				try {
 					while (!feof($handle)) {
 						$buf = fread($handle, self::CHUNK);
@@ -417,11 +676,30 @@ class MultipartService {
 							// check below reports a part that ended early.
 							break;
 						}
+						hash_update($partHash, $buf);
+						hash_update($objectHash, $buf);
+						$partBytes += strlen($buf);
 						TempFiles::writeAll($assembled, $buf);
 						$tick();
 					}
 				} finally {
 					fclose($handle);
+				}
+				// Short first: a part that could not be read to its end is a
+				// read failure the client may retry (500), not a part that
+				// changed (400, which SDKs do not retry).
+				if ($partBytes !== (int)$available[$part['number']]['size']) {
+					$this->logger->warning('S3 completion: a part could not be read completely', [
+						'app' => 's3_api',
+						'uploadId' => $upload->getUploadId(),
+						'part' => $part['number'],
+						'size' => $available[$part['number']]['size'],
+						'read' => $partBytes,
+					]);
+					throw new S3AuthException('InternalError', 'Part ' . $part['number'] . ' could not be read completely, please retry', Http::STATUS_INTERNAL_SERVER_ERROR);
+				}
+				if (!hash_equals($available[$part['number']]['etag'], hash_final($partHash))) {
+					throw new S3AuthException('InvalidPart', 'Part ' . $part['number'] . ' changed since it was uploaded, please upload it again', Http::STATUS_BAD_REQUEST);
 				}
 			}
 
@@ -438,7 +716,7 @@ class MultipartService {
 			TickFilter::append($assembled, $tick);
 
 			/** @var File $file */
-			$file = $resolveTarget($assembled, $total, $etag);
+			$file = $resolveTarget($assembled, $total, $etag, hash_final($objectHash));
 		} finally {
 			if (is_resource($assembled)) {
 				fclose($assembled);
@@ -453,6 +731,11 @@ class MultipartService {
 		// last read: that silence and the one of the delete do not add up.
 		$tick();
 		try {
+			// Fenced: a completion that lost its upload's lock to a second
+			// one must not take the parts from under it.
+			if (!$this->objectLock->renew()) {
+				throw new \RuntimeException('The completion lost its lock; the parts are left to the completion that took it');
+			}
 			$this->discard($bucketFolder, $upload);
 		} catch (\Throwable $e) {
 			$this->logger->warning('Could not discard a completed multipart upload; the cleanup job will', [
@@ -468,13 +751,14 @@ class MultipartService {
 	/**
 	 * Drop an upload's parts and its record.
 	 *
-	 * A part being stored while this runs may make the upload's folder
-	 * again after it was deleted here: partFolder() creates a missing one.
-	 * It does so under the scratch lock, and only while the record exists.
-	 * So the record goes first, and the folder is looked for once more
-	 * under that lock afterwards: a part that got its folder before is
-	 * removed then, one that comes after finds no record and is refused.
-	 * Otherwise the folder would stay, with nothing left that knows of it.
+	 * The folder goes first, then the record. A part being stored while
+	 * this runs may make the upload's folder again after it was deleted
+	 * here: partFolder() creates a missing one, under the scratch lock and
+	 * only while the record exists. So once the record is gone, the folder
+	 * is looked for once more under that lock: a part that got its folder
+	 * in between is removed then, one that comes after finds no record and
+	 * is refused. Otherwise the folder would stay, with nothing left that
+	 * knows of it.
 	 */
 	public function discard(Folder $bucketFolder, Upload $upload): void {
 		$this->deletePartFolder($bucketFolder, $upload->getUploadId());

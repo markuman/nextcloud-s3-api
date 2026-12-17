@@ -14,6 +14,7 @@ import re
 import secrets
 import subprocess
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -378,7 +379,9 @@ def object_lock_key(nc, sql, folder, key):
     """The `lock_key` of the object lock on `key` in the bucket on `folder`.
 
     Mirrors ObjectLockService::locationFor() -- `<storage>:<path>/<key>`
-    from the bucket folder's file cache row, sha256'd by run(). Change both
+    from the bucket folder's file cache row, NFC and case-folded, sha256'd
+    by run(). The PHP side starts from the deepest existing node on the key's
+    path; without a mount in between that is the same string. Change both
     together.
     """
     r = nc.http("PROPFIND", nc.dav_path(folder),
@@ -386,4 +389,5 @@ def object_lock_key(nc, sql, folder, key):
                 b"<d:prop><oc:fileid/></d:prop></d:propfind>", {"Depth": "0"})
     folder_id = int(re.search(rb"<oc:fileid>(\d+)</oc:fileid>", r.body).group(1))
     row = sql("SELECT storage, path FROM oc_filecache WHERE fileid = ?", folder_id)[0]
-    return hashlib.sha256(f"{row['storage']}:{row['path'].rstrip('/')}/{key}".encode()).hexdigest()
+    name = f"{row['storage']}:{row['path'].rstrip('/')}/{key}"
+    return hashlib.sha256(unicodedata.normalize("NFC", name).casefold().encode()).hexdigest()

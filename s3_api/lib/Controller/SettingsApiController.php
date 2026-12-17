@@ -10,6 +10,10 @@ use OCA\S3Api\Service\BucketService;
 use OCA\S3Api\Service\CorsConfigException;
 use OCA\S3Api\Service\CorsService;
 use OCP\AppFramework\Controller;
+use OCP\AppFramework\Utility\ITimeFactory;
+use OCP\Authentication\Exceptions\InvalidTokenException;
+use OCP\Authentication\Token\IProvider as ITokenProvider;
+use OCP\Authentication\Token\IToken;
 use OCP\AppFramework\Db\DoesNotExistException;
 use OCP\AppFramework\Http;
 use OCP\AppFramework\Http\Attribute\NoAdminRequired;
@@ -17,6 +21,10 @@ use OCP\AppFramework\Http\JSONResponse;
 use OCP\DB\Exception as DbException;
 use OCP\EventDispatcher\IEventDispatcher;
 use OCP\IRequest;
+use OCP\ISession;
+use OCP\IUserSession;
+use OCP\Security\Ip\IRemoteAddress;
+use OCP\User\Backend\IPasswordConfirmationBackend;
 use OCP\Lockdown\ILockdownManager;
 use OCP\Log\Audit\CriticalActionPerformedEvent;
 use Psr\Log\LoggerInterface;
@@ -31,6 +39,11 @@ class SettingsApiController extends Controller {
 		private IEventDispatcher $eventDispatcher,
 		private ILockdownManager $lockdownManager,
 		private LoggerInterface $logger,
+		private ISession $session,
+		private IUserSession $userSession,
+		private ITokenProvider $tokenProvider,
+		private ITimeFactory $timeFactory,
+		private IRemoteAddress $remoteAddress,
 		private ?string $userId,
 	) {
 		parent::__construct($appName, $request);
@@ -51,6 +64,71 @@ class SettingsApiController extends Controller {
 		}
 
 		return new JSONResponse(['error' => 'This app password has no access to files'], Http::STATUS_FORBIDDEN);
+	}
+
+	/** As Nextcloud's own: 30 minutes, plus a little for the round trip. */
+	private const PASSWORD_CONFIRM_SECONDS = 30 * 60 + 15;
+
+	/**
+	 * Refuse to issue a key to a browser session whose password was not
+	 * confirmed in the last half hour, as Nextcloud does for app passwords:
+	 * a key is a credential that outlives the session, so a hijacked
+	 * session must not be able to mint one.
+	 *
+	 * Not Nextcloud's #[PasswordConfirmationRequired]: a client logged in
+	 * with an app password -- the Ansible collection, scripts, what the
+	 * README recommends -- has no session to confirm in, and the strict
+	 * variant wants the account password with every call. An app password
+	 * already is a credential the user created deliberately, so those pass,
+	 * as do the cases Nextcloud itself exempts (SSO logins that cannot
+	 * confirm, backends that cannot check a password, trusted addresses).
+	 */
+	private function refuseUnconfirmedPassword(): ?JSONResponse {
+		try {
+			$token = $this->tokenProvider->getToken($this->session->getId());
+		} catch (InvalidTokenException|\OCP\Session\Exceptions\SessionNotAvailableException) {
+			// allowsBypassPasswordConfirmation() came with 33.0.8 and
+			// 34.0.3; before, there is no such exemption.
+			// @phpstan-ignore function.alreadyNarrowedType (older 33.0.x, 34.0.x)
+			if (method_exists($this->remoteAddress, 'allowsBypassPasswordConfirmation')
+				&& $this->remoteAddress->allowsBypassPasswordConfirmation()) {
+				return null;
+			}
+			$token = null;
+		}
+
+		if ($token !== null) {
+			if ($token->getType() === IToken::PERMANENT_TOKEN) {
+				// An app password, not a browser session.
+				return null;
+			}
+			$scope = $token->getScopeAsArray();
+			if (($scope[IToken::SCOPE_SKIP_PASSWORD_VALIDATION] ?? false) === true) {
+				return null;
+			}
+		} elseif ($this->session->get('app_password') !== null) {
+			// Basic auth with an app password, without a session token.
+			return null;
+		}
+
+		$user = $this->userSession->getUser();
+		// Nextcloud's PasswordConfirmationMiddleware exempts exactly these SSO
+		// backends: their browser sessions have no local password to confirm.
+		if ($user !== null && in_array($user->getBackendClassName(), ['user_saml', 'user_globalsiteselector'], true)) {
+			return null;
+		}
+
+		$backend = $user?->getBackend();
+		if ($user !== null && $backend instanceof IPasswordConfirmationBackend && !$backend->canConfirmPassword($user->getUID())) {
+			return null;
+		}
+
+		$lastConfirm = (int)$this->session->get('last-password-confirm');
+		if ($lastConfirm >= $this->timeFactory->getTime() - self::PASSWORD_CONFIRM_SECONDS) {
+			return null;
+		}
+
+		return new JSONResponse(['message' => 'Password confirmation is required', 'error' => 'Password confirmation is required'], Http::STATUS_FORBIDDEN);
 	}
 
 	/**
@@ -224,7 +302,7 @@ class SettingsApiController extends Controller {
 
 	#[NoAdminRequired]
 	public function createKey(int $bucketId): JSONResponse {
-		$refused = $this->refuseWithoutFilesystem();
+		$refused = $this->refuseWithoutFilesystem() ?? $this->refuseUnconfirmedPassword();
 		if ($refused !== null) {
 			return $refused;
 		}

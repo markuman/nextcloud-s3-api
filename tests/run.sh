@@ -164,6 +164,16 @@ if ! out="$(occ app:enable s3_api 2>&1)"; then
 	echo "${out}" >&2
 	exit 1
 fi
+# Run pending migrations explicitly: app:enable is a no-op when the app is
+# already active on a reused container, and migrate is a no-op at the latest.
+# occ only registers migrations:* with debug on; the tests run without it.
+occ config:system:set debug --type=boolean --value=true >/dev/null
+if ! out="$(occ migrations:migrate s3_api latest 2>&1)"; then
+	occ config:system:delete debug >/dev/null
+	echo "${out}" >&2
+	exit 1
+fi
+occ config:system:delete debug >/dev/null
 # Pretty URLs, so /apps/s3_api/s3 works as documented and not only behind
 # /index.php.
 occ config:system:set htaccess.RewriteBase --value=/ >/dev/null

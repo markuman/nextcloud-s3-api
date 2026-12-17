@@ -153,9 +153,10 @@ class S3RequestBody {
 		}
 
 		$trailers = [];
+		$lengthDeclared = ctype_digit((string)$request->getHeader('x-amz-decoded-content-length'));
 		try {
 			if ($this->isChunked($request)) {
-				$trailers = $this->copyChunked($input, $out, $hash, $verifier, $maxBytes);
+				$trailers = $this->copyChunked($input, $out, $hash, $lengthDeclared, $verifier, $maxBytes);
 				$this->assertDecodedLength($request, ftell($out));
 			} else {
 				$this->copyRaw($input, $out, $hash, $maxBytes);
@@ -306,7 +307,7 @@ class S3RequestBody {
 	 * @param resource $out
 	 * @return array<string, string> the trailers, by lower-case name
 	 */
-	private function copyChunked($in, $out, BodyHash $hash, ?ChunkSignatureVerifier $verifier = null, ?int $maxBytes = null): array {
+	private function copyChunked($in, $out, BodyHash $hash, bool $lengthDeclared, ?ChunkSignatureVerifier $verifier = null, ?int $maxBytes = null): array {
 		$total = 0;
 		while (true) {
 			$line = $this->readLine($in);
@@ -323,10 +324,19 @@ class S3RequestBody {
 					);
 				}
 
-				// Unsigned: the payload decoded so far is complete for every SDK
-				// we have seen, and rejecting would turn a working upload into a
-				// failure. Unless it announced a checksum trailer: that one is
-				// now missing, which PayloadIntegrity refuses.
+				// Unsigned: tolerated only where x-amz-decoded-content-length
+				// pins the length down -- every SDK sends it, and
+				// assertDecodedLength() holds the body to it. Without it, a
+				// body cut off at a chunk boundary would be stored as
+				// complete. An announced trailer does not do: any name
+				// counts as announced, and only checksums are checked.
+				if (!$lengthDeclared) {
+					throw new S3AuthException(
+						'IncompleteBody',
+						'aws-chunked body ended without its final chunk',
+						Http::STATUS_BAD_REQUEST,
+					);
+				}
 				return [];
 			}
 
@@ -418,14 +428,26 @@ class S3RequestBody {
 	 */
 	private function readTrailers($in): array {
 		$trailers = [];
-		while (($line = $this->readLine($in)) !== null) {
+		$lines = 0;
+		while (true) {
+			$line = $this->readLine($in);
+			if ($line === null) {
+				// The body ends before the blank line that closes it.
+				throw new S3AuthException(
+					'IncompleteBody',
+					'aws-chunked body ended before the end of its trailers',
+					Http::STATUS_BAD_REQUEST,
+				);
+			}
 			$line = trim($line);
 			if ($line === '') {
 				break;
 			}
 
+			// Lines, not names: a million `x:a` lines are one name.
+			$lines++;
 			$colon = strpos($line, ':');
-			if ($colon === false || count($trailers) >= self::MAX_TRAILERS) {
+			if ($colon === false || $lines > self::MAX_TRAILERS) {
 				throw new S3AuthException(
 					'InvalidRequest',
 					'Malformed aws-chunked body: bad trailer',
@@ -503,7 +525,14 @@ class S3RequestBody {
 				if ($line === '') {
 					return null;
 				}
-				return $line;
+				// A line the body ends in the middle of: a `0` cut off from
+				// its CRLF would otherwise pass for the final chunk, half a
+				// trailer for a whole one.
+				throw new S3AuthException(
+					'IncompleteBody',
+					'aws-chunked body ended in the middle of a line',
+					Http::STATUS_BAD_REQUEST,
+				);
 			}
 			if ($c === "\n") {
 				return rtrim($line, "\r");
@@ -524,24 +553,27 @@ class S3RequestBody {
 	 * @param resource $in
 	 */
 	private function consumeCrlf($in): void {
-		$seen = 0;
-		while ($seen < 2) {
+		// Exactly `\n` or `\r\n`: at most one `\r`, then a `\n`.
+		$c = fread($in, 1);
+		if ($c === "\r") {
 			$c = fread($in, 1);
-			if ($c === false || $c === '') {
-				return;
-			}
-			if ($c === "\n") {
-				return;
-			}
-			if ($c !== "\r") {
-				// Not a terminator after all: the body is misframed.
-				throw new S3AuthException(
-					'InvalidRequest',
-					'Malformed aws-chunked body: missing chunk terminator',
-					Http::STATUS_BAD_REQUEST,
-				);
-			}
-			$seen++;
+		}
+		if ($c === false || $c === '') {
+			// The body ends right after a chunk's bytes, without the CRLF
+			// that closes it: cut off, not complete.
+			throw new S3AuthException(
+				'IncompleteBody',
+				'aws-chunked body ended inside a chunk terminator',
+				Http::STATUS_BAD_REQUEST,
+			);
+		}
+		if ($c !== "\n") {
+			// Not a terminator after all: the body is misframed.
+			throw new S3AuthException(
+				'InvalidRequest',
+				'Malformed aws-chunked body: missing chunk terminator',
+				Http::STATUS_BAD_REQUEST,
+			);
 		}
 	}
 }

@@ -192,6 +192,20 @@
 			return origin.replace('*', atHostEnd ? '.evil.example' : 'evil');
 		}
 
+		/**
+		 * Run `action` once the password is confirmed. Core's dialog asks
+		 * only when the last confirmation is older than half an hour.
+		 */
+		function withPasswordConfirmation(action) {
+			if (window.OC && OC.PasswordConfirmation && typeof OC.PasswordConfirmation.requirePasswordConfirmation === 'function') {
+				OC.PasswordConfirmation.requirePasswordConfirmation(action, {}, function () {
+					notify(t(APP, 'Password confirmation is required.'));
+				});
+			} else {
+				action();
+			}
+		}
+
 		/** OC.dialogs.confirm where there is one, the browser's otherwise. */
 		function confirmThen(message, onYes) {
 			if (window.OC && OC.dialogs && typeof OC.dialogs.confirm === 'function') {
@@ -594,38 +608,42 @@
 				).value;
 				var labelInput = container.querySelector('.s3api-key-label');
 
-				fetch(baseUrl + '/buckets/' + addBucketId + '/keys', {
-					method: 'POST',
-					headers: headers({ 'Content-Type': 'application/json' }),
-					body: JSON.stringify({
-						permission: permission,
-						label: labelInput.value.trim(),
-					}),
-				})
-					.then(function (r) {
-						return r.json().then(function (d) {
-							return { ok: r.ok, data: d };
+				// A key outlives the session: the server wants the password
+				// confirmed in the last half hour, as for app passwords.
+				withPasswordConfirmation(function () {
+					fetch(baseUrl + '/buckets/' + addBucketId + '/keys', {
+						method: 'POST',
+						headers: headers({ 'Content-Type': 'application/json' }),
+						body: JSON.stringify({
+							permission: permission,
+							label: labelInput.value.trim(),
+						}),
+					})
+						.then(function (r) {
+							return r.json().then(function (d) {
+								return { ok: r.ok, data: d };
+							});
+						})
+						.then(function (res) {
+							if (res.ok) {
+								document.getElementById('s3api-modal-access-key').value =
+									res.data.accessKey;
+								document.getElementById('s3api-modal-secret-key').value =
+									res.data.secretKey;
+								document.getElementById('s3api-secret-modal').style.display =
+									'flex';
+								labelInput.value = '';
+								loadKeys(addBucketId);
+							} else {
+								notify(
+									(res.data && res.data.error) || t(APP, 'Failed to create key.')
+								);
+							}
+						})
+						.catch(function () {
+							notify(t(APP, 'Failed to create key.'));
 						});
-					})
-					.then(function (res) {
-						if (res.ok) {
-							document.getElementById('s3api-modal-access-key').value =
-								res.data.accessKey;
-							document.getElementById('s3api-modal-secret-key').value =
-								res.data.secretKey;
-							document.getElementById('s3api-secret-modal').style.display =
-								'flex';
-							labelInput.value = '';
-							loadKeys(addBucketId);
-						} else {
-							notify(
-								(res.data && res.data.error) || t(APP, 'Failed to create key.')
-							);
-						}
-					})
-					.catch(function () {
-						notify(t(APP, 'Failed to create key.'));
-					});
+				});
 				return;
 			}
 

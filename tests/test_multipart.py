@@ -358,9 +358,13 @@ def test_compound_etag_works_for_compare_and_swap(boto, s3, sql, bucket, upload)
     out = complete(boto, bucket, key, upload_id, [(1, etag)])
     compound = out["ETag"]
 
-    sql("UPDATE oc_s3api_etags SET nc_etag = NULL WHERE etag = ?", compound.strip('"'))
+    # By file id: the same content from earlier runs on a reused instance
+    # (KEEP=1) has the same compound ETag.
+    (row,) = sql("SELECT e.file_id FROM oc_s3api_etags e JOIN oc_filecache f ON f.fileid = e.file_id "
+                 "WHERE e.etag = ? AND f.path LIKE ?", compound.strip('"'), "%/" + key)
+    sql("UPDATE oc_s3api_etags SET nc_etag = NULL WHERE file_id = ?", row["file_id"])
     assert s3.head(bucket, key).etag == compound
-    assert sql("SELECT COUNT(*) AS n FROM oc_s3api_etags WHERE etag = ? AND nc_etag IS NULL", compound.strip('"')) == [{"n": 0}]
+    assert sql("SELECT nc_etag FROM oc_s3api_etags WHERE file_id = ?", row["file_id"])[0]["nc_etag"] is not None
     assert s3.head(bucket, key).etag == compound
     assert s3.put(bucket, key, b"next", headers={"If-Match": compound}).status == 200
 
@@ -448,6 +452,37 @@ def shared_buckets(nc, nc_bob, env):
            (theirs, S3Client(env.endpoint, k2["accessKey"], k2["secretKey"])))
     unshare(nc, share_id)
     nc.remove(folder)
+
+
+def test_pre_write_permission_failure_keeps_compound_etag(shared_buckets, nc, sql):
+    """Revoking UPDATE makes PUT fail before a byte is written; the old
+    compound ETag must not be replaced by a later plain content hash."""
+    _, share_id, _, (theirs, client) = shared_buckets
+    key = "compound-" + secrets.token_hex(3)
+    payload = b"compound on a share"
+    upload_id, part = start_upload(client, theirs["bucketName"], key, payload)
+    r = client.request("POST", theirs["bucketName"], key, complete_body(part), query={"uploadId": upload_id})
+    assert r.status == 200, r.body
+    compound = client.head(theirs["bucketName"], key).etag
+    assert compound.endswith('-1"')
+    (before,) = sql("SELECT e.file_id, e.etag, e.guard FROM oc_s3api_etags e "
+                    "JOIN oc_filecache f ON f.fileid = e.file_id WHERE e.etag = ? AND f.path LIKE ?",
+                    compound.strip('"'), "%/" + key)
+
+    r = nc.http("PUT", f"/ocs/v2.php/apps/files_sharing/api/v1/shares/{share_id}", b"permissions=29",
+                {"Content-Type": "application/x-www-form-urlencoded"})
+    assert r.status == 200, r.body
+    try:
+        r = client.put(theirs["bucketName"], key, b"must not be written")
+        assert r.status == 403, r.body
+        assert r.error_code == "AccessDenied"
+        (after,) = sql("SELECT file_id, etag, guard FROM oc_s3api_etags WHERE file_id = ?", before["file_id"])
+        assert after == before
+        assert client.head(theirs["bucketName"], key).etag == compound
+        assert client.get(theirs["bucketName"], key).body == payload
+    finally:
+        nc.http("PUT", f"/ocs/v2.php/apps/files_sharing/api/v1/shares/{share_id}", b"permissions=31",
+                {"Content-Type": "application/x-www-form-urlencoded"})
 
 
 def test_deleting_a_bucket_leaves_other_buckets_uploads_alone(nc, nc_bob, sql, shared_buckets):

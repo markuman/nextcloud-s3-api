@@ -44,9 +44,9 @@ implements the parts that let a real tool use it as a backend:
 <tr><td width="50%" valign="top">
 
 ### 🔒 Conditional writes that actually hold
-`If-Match` / `If-None-Match` with **serialised concurrent writers**, so exactly one of a set of
-racing writes wins. That makes the store usable as a compare-and-swap primitive, not just a
-key-value dump.
+`If-Match` / `If-None-Match` with **serialised concurrent conditional writers**, so exactly one of
+a set of racing conditional writes wins. That makes the store usable as a compare-and-swap
+primitive, not just a key-value dump — as long as every writer of a key writes conditionally.
 
 </td><td width="50%" valign="top">
 
@@ -305,7 +305,11 @@ full, `[]` deletes them. Send neither to leave the rules as they are: `enabled: 
   is taken or an overlapping folder.
 
 **Creating a key** — `permission` is `readonly` (default) or `readwrite`, `label` is optional, at
-most 255 characters. `400` for anything else.
+most 255 characters. `400` for anything else. From a browser session the password must have been
+confirmed in the last 30 minutes (`403 Password confirmation is required`; the settings page
+asks) — Nextcloud's ordinary password confirmation, as for changing an email address. Not the
+strict one Nextcloud wants for a new app password, which asks for the password on every call.
+Requests authenticated with an app password need no confirmation.
 
 **Not found:** a bucket or key of another user answers `404`, exactly like one that does not
 exist, so ids cannot be probed. A key id under the wrong bucket id is `404` too.
@@ -414,8 +418,8 @@ retries transient S3 errors, so the usual race resolves on its own.
 | HeadObject               | HEAD   |                                                           |
 | PutObject                | PUT    | `If-Match`, `If-None-Match`, `aws-chunked` bodies         |
 | CopyObject               | PUT    | `x-amz-copy-source`, same bucket only, conditions below   |
-| DeleteObject             | DELETE |                                                           |
-| DeleteObjects            | POST   | `?delete`                                                 |
+| DeleteObject             | DELETE | `If-Match`                                                |
+| DeleteObjects            | POST   | `?delete`, `<ETag>` per object                            |
 | CreateMultipartUpload    | POST   | `?uploads`                                                |
 | UploadPart               | PUT    | `?uploadId&partNumber`                                    |
 | UploadPartCopy           | PUT    | plus `x-amz-copy-source-range`, `x-amz-copy-source-if-*`  |
@@ -429,6 +433,10 @@ retries transient S3 errors, so the usual race resolves on its own.
 `CopyObject` takes `If-Match` / `If-None-Match` on the target and `x-amz-copy-source-if-match`,
 `-if-none-match`, `-if-modified-since`, `-if-unmodified-since` on the source; `UploadPartCopy` the
 latter four.
+
+There are no versions: `versionId=null` is the object itself, as on an unversioned S3 bucket, any
+other `versionId` is `400 InvalidArgument` (`NoSuchVersion` per object in `DeleteObjects`), in
+`x-amz-copy-source` as well.
 
 Any other subresource (`?acl`, `?tagging`, `?lifecycle`, …) answers `NotImplemented` rather than
 being ignored — an ignored subresource would otherwise be handled as an operation on the object
@@ -513,23 +521,80 @@ is exact. A change made outside it (WebDAV, sync client, the disk) that keeps si
 caught where Nextcloud's etag is unique per write — object storage as primary, most external
 storages — but not on local storage, where Nextcloud's etag is itself derived from mtime, inode,
 device and size, and an in-place rewrite within the same second keeps all four. Compare-and-swap
-between writers that all go through this API is not affected.
+between conditional writers that all go through this API is not affected.
+
+Only the explicit `UPDATE` permission check before `putContent()` is known to leave the file
+untouched. Once that method has been called, its exception type cannot distinguish a pre-write
+refusal from a post-write hook: even `ForbiddenException`, `NotPermittedException` and
+`LockedException` can arrive after storage. Every overwrite exception therefore invalidates the
+record conservatively. This includes a workflow or antivirus hook that merely sets `$run = false`
+and yields `GenericFileException`. For an unchanged multipart object, the next read can consequently
+replace its compound ETag with the plain content MD5. No bytes are lost, but a conditional write
+using the old compound ETag returns `412`; retry it with the ETag from a fresh `HEAD`.
 
 </details>
 
 * **Conditional writes** return `412 PreconditionFailed`. `If-None-Match: *` is create-only,
-  `If-Match: <etag>` replaces exactly that version. Concurrent conditional writes to one key are
-  serialised, so exactly one of a set of racing creates or updates succeeds. The lock behind
-  that is a database row; should a PHP process die while holding it, conditional writes to that
-  one key answer `503 SlowDown` until it counts as stale after fifteen minutes, longer for a large
-  write (completing a multipart upload, a copy) by the time its bytes take at 4 MiB/s — about 43
-  minutes more for 10 GiB, six hours at most. Other keys, reads and unconditional writes are
-  unaffected.
+  `If-Match: <etag>` replaces exactly that version. Every S3 PUT, copy and multipart completion of
+  one key is serialised through storage, read-back and the ETag commit, conditional or not; a
+  conditional delete is serialised too. `GET`, `HEAD` and copy-source evaluation hold the same key
+  lock until the file is open. One that finds the key busy waits up to three seconds, then gets
+  `503 SlowDown`. Unconditional deletes take no key lock. The lock is a database row. A PHP fatal
+  releases it on shutdown; should a PHP process be killed while holding it, operations that need
+  the key answer `503` until it counts as stale after fifteen minutes, longer for a large write by
+  three passes over its bytes at 4 MiB/s — about 26 minutes more for 2 GiB, two hours for 10 GiB,
+  six hours at most. Before changing or recording anything, a writer renews the lock and checks it
+  is still its own. Other keys are unaffected. WebDAV and sync clients do not take this app lock;
+  compare-and-swap against writers outside this API is not guaranteed. Clients that use a key for
+  compare-and-swap must therefore write it conditionally through this API every time.
+* **What is stored is checked against what was sent.** The MD5 of every upload is taken on the way
+  in and compared with the stored file, which is read back for the ETag anyway; so are copies
+  (against the bytes read from the source) and assembled multipart objects, part by part. That costs
+  one MD5 pass over every upload on the server's CPU, a few hundred MB/s per core. A write that
+  fails that check, or the size check before it, answers `500` and is logged. As a rule nothing is
+  deleted automatically: Nextcloud writes in place, so the current bytes may be a torso of that
+  write — or somebody else's complete, already confirmed write. Automatic cleanup could not tell
+  them apart safely. The recorded ETag is invalidated instead, so the next read hashes what is
+  there; the previous version is in the file versions, if the app is on. **A compare-and-swap client
+  hits a torso hard:** after an `If-Match` overwrite that failed, its retry gets `412`, and reading
+  the key gives the torso. A failed create-only write can leave one too, in which case its
+  `If-None-Match: *` retry also gets `412`; inspect the current object and use its fresh ETag rather
+  than letting cleanup risk deleting a later writer's data. The old ETag never stays on a torso,
+  also one of the old size. A file that cannot be read completely gets no ETag rather than a wrong
+  one, and a
+  warning in the log with its path — after a change outside Nextcloud, `occ files:scan` fixes it. A
+  write that does not fit the quota is refused up front (`403`), counting its whole size also for an
+  overwrite, as Nextcloud itself does. **Parts** are written under a staging name, checked, and only
+  then moved into place, the earlier one moved aside and put back should the move fail: a part that
+  fails leaves an earlier upload of that part usable.
+* **Reads under a writer's lock** answer `503 SlowDown`, retryable, instead of a body; so does a
+  `GET` or a copy that finds the object or source changed between looking it up and opening it.
+  With Nextcloud's file locking on, the open file is held as it is; with `filelocking.enabled`
+  false, a write while the body goes out can still produce a mix, never longer than announced.
+  `GET` and `HEAD` take `If-Modified-Since` and `If-Unmodified-Since` as well.
+* **Not stored:** `Content-Type`, `Cache-Control`, `x-amz-meta-*` and the like are accepted and
+  dropped; Nextcloud derives the content type from the file name. Headers that ask for a
+  guarantee are refused with `501 NotImplemented` instead: SSE-C and SSE-KMS
+  (`x-amz-server-side-encryption-*`, `x-amz-server-side-encryption: aws:kms`), Object Lock
+  (`x-amz-object-lock-*`) and the delete conditions `x-amz-if-match-size` /
+  `-last-modified-time`. `x-amz-server-side-encryption: AES256` is accepted — the Terraform
+  backend sends it — and means whatever encryption at rest the Nextcloud admin set up.
+* **Requests run as the key's owner.** Workflow rules (`files_accesscontrol`), file versions,
+  activity and the audit log see that user. An app restricted to groups (*Apps → S3 API → Limit to
+  groups*) refuses keys of users outside them with `403 AccessDenied`.
+* **View-only shares** (download switched off by the sharer) are not downloaded through S3 either:
+  `GetObject`, `CopyObject` and `UploadPartCopy` answer `403 AccessDenied`. `HEAD` and listings
+  still work, but report the fixed ETag `"0-0"` rather than a content MD5 or anything storage-derived; ETag-conditional
+  reads, writes and deletes on such a file answer `403`, and ListParts uses the placeholder too.
+  They cannot be used to confirm guesses about forbidden bytes. Only Nextcloud's own share attribute counts;
+  apps that restrict downloads some other way (secure view, watermarking) are not known to this app.
 * **Streaming.** Uploads are not held in memory. `Content-Encoding: aws-chunked` with a trailing
   checksum — the default for current AWS SDKs — is decoded rather than stored verbatim. Where the
   client signs each chunk (`STREAMING-AWS4-HMAC-SHA256-PAYLOAD`) the signature chain is verified,
   which is what ties the uploaded bytes to the credential: with that payload type, SigV4 itself
-  covers only the headers.
+  covers only the headers. An unsigned chunked body without its final chunk is accepted only
+  with `x-amz-decoded-content-length` (which every SDK sends); without it, a body cut off at a
+  chunk boundary could not be told from a complete one.
 * **Multipart parts** live in a hidden `.s3-uploads/` folder inside the bucket while an upload is
   in flight, excluded from listings. Uploads never completed or aborted are reclaimed after a week
   by a background job, and go with their bucket when it is deleted. A `.s3-uploads` that is not a
