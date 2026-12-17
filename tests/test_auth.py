@@ -1,5 +1,6 @@
 """SigV4 verification, key scoping and permissions."""
 import datetime
+import hashlib
 import json
 import secrets
 import time
@@ -220,6 +221,18 @@ def test_deleted_account_leaves_no_rows(occ, sql, user_with_key):
     assert client.get(bucket["bucketName"], "x").error_code == "InvalidAccessKeyId"
 
 
+def throttled_key(metadata, candidates):
+    """Which of `candidates` a row of oc_bruteforce_attempts names. Up to
+    Nextcloud 35 `metadata` is the JSON, from 36 on its sha1
+    (DatabaseBackend::hashMetaData())."""
+    if metadata.startswith("{"):
+        return json.loads(metadata).get("accessKey")
+    for key in candidates:
+        if hashlib.sha1(json.dumps({"accessKey": key}, separators=(",", ":")).encode()).hexdigest() == metadata:
+            return key
+    return metadata
+
+
 def test_failed_credentials_are_throttled(occ, sql, env, bucket, prefix):
     """Wrong secrets and unknown keys count as brute force attempts; a stale
     clock does not. tests/run.sh switches the protection off, so this turns it
@@ -240,7 +253,7 @@ def test_failed_credentials_are_throttled(occ, sql, env, bucket, prefix):
         rows = sql("SELECT metadata FROM oc_bruteforce_attempts WHERE action = ?", action)
         assert len(rows) == 3
         # The throttle is per address; the metadata says which key was tried.
-        keys = sorted(json.loads(r["metadata"]).get("accessKey") for r in rows)
+        keys = sorted(throttled_key(r["metadata"], [env.rw.access, "NOSUCHKEY0000000000X"]) for r in rows)
         assert keys == sorted([env.rw.access, env.rw.access, "NOSUCHKEY0000000000X"])
     finally:
         occ("config:system:set", "auth.bruteforce.protection.enabled", "--type=boolean", "--value=false")
@@ -375,7 +388,7 @@ def test_success_forgives_only_its_own_key(occ, sql, env, bucket, prefix):
         assert len(sql("SELECT id FROM oc_bruteforce_attempts WHERE action = ?", action)) == 2
         assert client.put(bucket, prefix + "x", b"x").status == 200
         rows = sql("SELECT metadata FROM oc_bruteforce_attempts WHERE action = ?", action)
-        assert [json.loads(r["metadata"]).get("accessKey") for r in rows] == ["NOSUCHKEY0000000000X"]
+        assert [throttled_key(r["metadata"], [env.rw.access, "NOSUCHKEY0000000000X"]) for r in rows] == ["NOSUCHKEY0000000000X"]
     finally:
         occ("config:system:set", "auth.bruteforce.protection.enabled", "--type=boolean", "--value=false")
         occ("config:system:delete", "auth.bruteforce.protection.force.database")
