@@ -3,7 +3,7 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com).
 
-## 1.9.0 – 2026-12-16
+## 1.9.0 – 2026-12-17
 
 **Bucket CORS**, so browser apps can talk SigV4 to a bucket directly. Adds a migration (two columns
 and an index on `bucket_name` on `s3api_buckets`). Off for every bucket until its owner switches it on.
